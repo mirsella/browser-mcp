@@ -24,7 +24,7 @@ use rmcp::{
         CacheScope, CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
         CancelledNotificationParam, ClientRequest, ContentBlock, Implementation, ListToolsRequest,
         ListToolsResult, PaginatedRequestParams, RequestMetaObject, ResultType, ServerCapabilities,
-        ServerInfo, ServerResult, Tool, ToolAnnotations,
+        ServerConfig, ServerResult, Tool, ToolAnnotations,
     },
     service::{PeerRequestOptions, RequestContext, RunningService, ServiceError},
 };
@@ -433,7 +433,7 @@ fn adapter_request_error(error: ServiceError) -> rmcp::ErrorData {
 }
 
 impl ServerHandler for Adapter {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         browser_server_info()
     }
 
@@ -1266,7 +1266,7 @@ fn compact_help(request: CallToolRequestParams, tools: &[Tool]) -> Result<CallTo
 }
 
 impl ServerHandler for Connection {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         browser_server_info()
     }
     async fn list_tools(
@@ -1450,8 +1450,8 @@ async fn bounded_request<T>(
     result
 }
 
-fn browser_server_info() -> ServerInfo {
-    ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+fn browser_server_info() -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::from_build_env())
         .with_instructions(
             "Controls a shared Chromium-family browser with connection-isolated pages.".to_owned(),
@@ -1968,13 +1968,6 @@ mod tests {
                 Ok(CallToolResult::error(vec![ContentBlock::text("test error")]).into())
             }
         }
-        struct ModernClient;
-        impl rmcp::ClientHandler for ModernClient {
-            fn get_info(&self) -> rmcp::model::ClientInfo {
-                ().get_info()
-                    .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
-            }
-        }
         let (server_io, client_io) = tokio::io::duplex(4096);
         let (broker, internal) = tokio::join!(Broker.serve(server_io), ().serve(client_io));
         let broker = broker.unwrap();
@@ -1996,15 +1989,13 @@ mod tests {
         };
         let (modern_io, adapter_io) = tokio::io::duplex(4096);
         let (legacy_io, legacy_adapter_io) = tokio::io::duplex(4096);
-        let (server, modern, legacy_server, legacy) = tokio::join!(
+        let (server, (modern, list), legacy_server, legacy) = tokio::join!(
             adapter().serve(adapter_io),
-            ModernClient.serve(modern_io),
+            discover_and_list_tools(modern_io),
             adapter().serve(legacy_adapter_io),
             ().serve(legacy_io),
         );
-        let modern = modern.unwrap();
         let legacy = legacy.unwrap();
-        let list = modern.list_tools(None).await.unwrap();
         assert_eq!(list.result_type, Some(ResultType::COMPLETE));
         assert_eq!(list.ttl_ms, Some(0));
         assert_eq!(list.cache_scope, Some(rmcp::model::CacheScope::Private));
@@ -2104,21 +2095,41 @@ mod tests {
             lifecycle: Arc::default(),
         };
         let (server_io, client_io) = tokio::io::duplex(4096);
-        let (server, client) = tokio::join!(connection.serve(server_io), ().serve(client_io));
+        let (server, (client, result)) = tokio::join!(
+            connection.serve(server_io),
+            discover_and_list_tools(client_io)
+        );
         let server = server.unwrap();
-        let client = client.unwrap();
-        let result = client.list_tools(None).await.unwrap();
         assert_eq!(result.ttl_ms, Some(0));
         assert_eq!(result.cache_scope, Some(CacheScope::Private));
         client.cancel().await.unwrap();
         server.cancel().await.unwrap();
     }
 
+    async fn discover_and_list_tools(
+        stream: tokio::io::DuplexStream,
+    ) -> (RunningService<RoleClient, ()>, ListToolsResult) {
+        use rmcp::{ClientLifecycleMode, ClientServiceExt, model::ProtocolVersion};
+
+        let client = ()
+            .serve_with_lifecycle(
+                stream,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            )
+            .await
+            .unwrap();
+        // The server finishes discovery only after the first versioned request.
+        let tools = client.list_tools(None).await.unwrap();
+        (client, tools)
+    }
+
     #[tokio::test]
     async fn adapter_preserves_host_metadata_and_cancellation() {
         struct PendingBroker(tokio::sync::mpsc::UnboundedSender<RequestContext<rmcp::RoleServer>>);
         impl ServerHandler for PendingBroker {
-            fn get_info(&self) -> ServerInfo {
+            fn get_info(&self) -> ServerConfig {
                 browser_server_info()
             }
 

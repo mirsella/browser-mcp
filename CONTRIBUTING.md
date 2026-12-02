@@ -173,5 +173,5 @@ Use `npm_mode=dry-run` to verify without writing. Versions 1.x use `opencode1`;
 2.x use `latest`. GitHub releases attach the same tested tarball and
 `SHA256SUMS`. Keep npm, Cargo and Codex versions synchronized.
 
-CI runs headed tests against Chrome for Testing 155.0.8059.39. Update the pin
+CI runs headed tests against Chrome for Testing 158.0.8127.91. Update the pin
 when validating a new browser version.

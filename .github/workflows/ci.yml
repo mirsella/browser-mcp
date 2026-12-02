@@ -10,19 +10,19 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
           targets: x86_64-unknown-linux-musl
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
       - name: Install pinned Bun from npm registry
-        run: npm install --global bun@1.4.3
-      - uses: pnpm/action-setup@v4
+        run: npm install --global bun@1.4.5
+      - uses: pnpm/action-setup@v6.1.1
         with:
-          version: 10
+          version: 12.25.1
       - run: pnpm install --frozen-lockfile
       - run: cargo fmt --check
       - run: cargo test --all-targets
@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends ffmpeg
-          chrome_version=155.0.8059.39
+          chrome_version=158.0.8127.91
           curl --fail --location --silent --show-error \
             "https://storage.googleapis.com/chrome-for-testing-public/${chrome_version}/linux64/chrome-linux64.zip" \
             --output "$RUNNER_TEMP/chrome-linux64.zip"
@@ -45,12 +45,12 @@ jobs:
             --user-data-dir="$RUNNER_TEMP/chrome-preflight" --dump-dom about:blank \
             > "$RUNNER_TEMP/chrome-preflight.html"
           echo "OPENCODE_BROWSER_EXECUTABLE=$RUNNER_TEMP/chrome-linux64/chrome" >> "$GITHUB_ENV"
-          bunx chrome-devtools-mcp@1.13.0 --help >/dev/null
+          bunx chrome-devtools-mcp@1.14.0 --help >/dev/null
       - name: Test real browser routing
         run: xvfb-run -a cargo test --release --test e2e -- --ignored --nocapture --test-threads=1
       - name: Save recording diagnostics on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: recording-diagnostics
           path: |
@@ -74,7 +74,7 @@ jobs:
           ./node_modules/@mirsella/browser-mcp/vendor/browser-mcp --version
       - name: Checksum release package
         run: sha256sum mirsella-browser-mcp-*.tgz > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: npm-package
           path: |
