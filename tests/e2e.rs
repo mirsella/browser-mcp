@@ -1174,6 +1174,7 @@ async fn compact_startup_does_not_require_downstream() {
         .port();
     let mut command = adapter_command(&root, false, &profile, port, "shared-window");
     command
+        .current_dir(&root)
         .env_remove("XDG_RUNTIME_DIR")
         .env_remove("OPENCODE_BROWSER_PROFILE")
         .env("TMPDIR", &root)
@@ -1188,6 +1189,11 @@ async fn compact_startup_does_not_require_downstream() {
     let transport = TokioChildProcess::new(command).expect("start compact MCP adapter");
     let client = ().serve(transport).await.expect("initialize compact adapter");
     wait_for_socket(&socket).await;
+    let pid = broker_pid(&socket).await;
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{pid}/cwd")).expect("read broker working directory"),
+        Path::new("/")
+    );
     assert_eq!(
         client
             .list_all_tools()

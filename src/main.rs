@@ -50,6 +50,7 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(70);
 const WORKER_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_POOLED_WORKERS: usize = 8;
+const POOLED_WORKER_IDLE: Duration = Duration::from_secs(60);
 const MAX_PAGES_PER_SESSION_DEFAULT: usize = 5;
 const MAX_PAGES_PER_SESSION_HARD_LIMIT: usize = 32;
 const fn default_max_pages_per_session() -> usize {
@@ -813,7 +814,7 @@ impl ClientHandler for DownstreamClient {
 }
 
 type Downstream = RunningService<RoleClient, DownstreamClient>;
-type WorkerPool = Arc<Mutex<HashMap<PathBuf, Vec<Downstream>>>>;
+type WorkerPool = Arc<Mutex<HashMap<PathBuf, Vec<(Instant, Downstream)>>>>;
 struct Session {
     views: views::ViewState,
     recording: Option<PathBuf>,
@@ -1033,12 +1034,33 @@ async fn recycle_worker(pool: &WorkerPool, workspace: PathBuf, worker: Downstrea
     }
     let mut pool = pool.lock().await;
     if pool.values().map(Vec::len).sum::<usize>() < MAX_POOLED_WORKERS {
-        pool.entry(workspace).or_default().push(worker);
+        pool.entry(workspace)
+            .or_default()
+            .push((Instant::now(), worker));
         return;
     }
     drop(pool);
     if let Err(error) = stop_worker(worker).await {
         warn!(%error, "failed to stop excess pooled Chrome DevTools MCP worker");
+    }
+}
+
+async fn stop_pooled_workers(pool: &WorkerPool, max_age: Option<Duration>) {
+    let mut pooled = Vec::new();
+    pool.lock().await.retain(|_, workers| {
+        pooled.extend(
+            workers
+                .extract_if(.., |(time, _)| {
+                    max_age.is_none_or(|age| time.elapsed() >= age)
+                })
+                .map(|(_, worker)| worker),
+        );
+        !workers.is_empty()
+    });
+    for result in futures_util::future::join_all(pooled.into_iter().map(stop_worker)).await {
+        if let Err(error) = result {
+            warn!(%error, "failed to stop pooled Chrome DevTools MCP worker");
+        }
     }
 }
 
@@ -1280,29 +1302,14 @@ impl BrowserProxy {
                 .await
                 .get_mut(workspace)
                 .and_then(Vec::pop);
-            let Some(worker) = worker else {
+            let Some((pooled_at, worker)) = worker else {
                 return spawn_downstream(&self.config, workspace).await;
             };
-            if worker_is_healthy(&worker).await {
+            if pooled_at.elapsed() < POOLED_WORKER_IDLE && worker_is_healthy(&worker).await {
                 return Ok(worker);
             }
             if let Err(error) = stop_worker(worker).await {
-                warn!(%error, "failed to stop unhealthy pooled Chrome DevTools MCP worker");
-            }
-        }
-    }
-
-    async fn stop_pooled_workers(&self) {
-        let pooled = self
-            .worker_pool
-            .lock()
-            .await
-            .drain()
-            .flat_map(|(_, workers)| workers)
-            .collect::<Vec<_>>();
-        for result in futures_util::future::join_all(pooled.into_iter().map(stop_worker)).await {
-            if let Err(error) = result {
-                warn!(%error, "failed to stop pooled Chrome DevTools MCP worker");
+                warn!(%error, "failed to stop expired or unhealthy pooled Chrome DevTools MCP worker");
             }
         }
     }
@@ -1386,7 +1393,7 @@ impl BrowserProxy {
                 session.stop_worker(&id).await;
             }
         }
-        self.stop_pooled_workers().await;
+        stop_pooled_workers(&self.worker_pool, None).await;
         let mut sessions = self.sessions.lock().await;
         sessions.retain(|_, slot| Arc::strong_count(slot) > 1);
     }
@@ -2107,6 +2114,7 @@ impl BrowserProxy {
         Ok(())
     }
     async fn cleanup_idle_sessions(&self) -> Result<()> {
+        stop_pooled_workers(&self.worker_pool, Some(POOLED_WORKER_IDLE)).await;
         let now = unix_time_seconds()?;
         if self.tracker.read().await.is_none() && self.persistence.cleanup_due(now, self.idle) {
             let endpoint = self.supervisor.endpoint_identity().await?;
@@ -2172,7 +2180,7 @@ impl BrowserProxy {
                 .map(|(id, mut session)| async move { session.stop_worker(&id).await }),
         )
         .await;
-        self.stop_pooled_workers().await;
+        stop_pooled_workers(&self.worker_pool, None).await;
         if preserve_browser {
             if let Some(tracker) = self.tracker.write().await.take() {
                 tracker.shutdown().await;
@@ -2428,6 +2436,42 @@ fn validate_config(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expired_pool_workers_close_without_stopping_fresh_workers() {
+        use rmcp::ServerHandler;
+
+        struct Worker;
+        impl ServerHandler for Worker {}
+
+        let spawn = || async {
+            let (server, client) = tokio::io::duplex(4096);
+            let (server, client) = tokio::join!(
+                Worker.serve(server),
+                DownstreamClient { roots: vec![] }.serve(client),
+            );
+            (server.unwrap(), client.unwrap())
+        };
+        let (expired_server, expired) = spawn().await;
+        let (fresh_server, fresh) = spawn().await;
+        let workspace = PathBuf::from("/workspace");
+        let now = Instant::now();
+        let cutoff = now - POOLED_WORKER_IDLE;
+        let pool = Arc::new(Mutex::new(HashMap::from([(
+            workspace.clone(),
+            vec![(cutoff, expired), (now, fresh)],
+        )])));
+
+        stop_pooled_workers(&pool, Some(POOLED_WORKER_IDLE)).await;
+        timeout(WORKER_STOP_TIMEOUT, expired_server.waiting())
+            .await
+            .expect("expired worker transport is still open")
+            .unwrap();
+        assert!(worker_is_healthy(&pool.lock().await[&workspace][0].1).await);
+        assert!(!fresh_server.is_closed());
+        stop_pooled_workers(&pool, None).await;
+        assert!(pool.lock().await.is_empty());
+    }
 
     fn content_text(content: &ContentBlock) -> Option<&str> {
         content.as_text().map(|text| text.text.as_str())

@@ -52,10 +52,14 @@ const CONNECT_HANDSHAKE: u8 = 0;
 const RELEASE_HANDSHAKE: u8 = 1;
 const CODEX_RELEASE_HANDSHAKE: u8 = 5;
 const VERSIONED_CONNECT_HANDSHAKE: u8 = 4;
+const WORKSPACE_CONNECT_HANDSHAKE: u8 = 6;
 const ACCEPTED_RESPONSE: u8 = 1;
 const CONFIG_MISMATCH_RESPONSE: u8 = 2;
 const RESTARTING_RESPONSE: u8 = 3;
+const WORKSPACE_REJECTED_RESPONSE: u8 = 4;
+const CONFIG_MISMATCH: &str = "browser configuration does not match the running managed broker";
 const MAX_VERSION_BYTES: usize = 256;
+const MAX_WORKSPACE_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 static PACKAGE_VERSION: LazyLock<Version> = LazyLock::new(|| {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("package version must be valid SemVer")
@@ -107,8 +111,13 @@ pub(super) async fn run(cli: Cli) -> Result<()> {
         Some(ProcessMode::ManagedBroker) => {
             let encoded = std::env::var(MANAGED_CONFIG_ENV)
                 .context("managed browser broker configuration is missing")?;
-            let config: Config = serde_json::from_str(&encoded)
+            let mut config: Config = serde_json::from_str(&encoded)
                 .context("managed browser broker configuration is invalid")?;
+            let launch_dir =
+                std::env::current_dir().context("cannot resolve broker launch directory")?;
+            resolve_secrets_file(&mut config, &launch_dir)?;
+            std::env::set_current_dir("/")
+                .context("failed to release the broker working directory")?;
             validate_config(&config)?;
             let paths = RuntimePaths::new(&config)?;
             paths.prepare_parent()?;
@@ -278,9 +287,33 @@ fn validate_private_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn bridge(paths: RuntimePaths, direct_tools: bool, config: Config) -> Result<()> {
+fn resolve_secrets_file(config: &mut Config, directory: &Path) -> Result<()> {
+    if let Some(path) = config
+        .secrets_file
+        .as_mut()
+        .filter(|path| path.is_relative())
+    {
+        // Keep the final symlink for Secrets::load to reject.
+        *path = std::path::absolute(directory.join(&*path))
+            .context("cannot resolve configured secrets file")?;
+    }
+    Ok(())
+}
+
+async fn bridge(paths: RuntimePaths, direct_tools: bool, mut config: Config) -> Result<()> {
+    let workspace = std::env::current_dir().context("failed to resolve the adapter workspace")?;
+    let legacy_secrets = config
+        .secrets_file
+        .clone()
+        .filter(|path| path.is_relative());
+    resolve_secrets_file(&mut config, &workspace)?;
+    // The broker receives the workspace explicitly, including on reconnect.
+    // An idle stdio transport doesn't need to pin the workspace on disk.
+    std::env::set_current_dir("/").context("failed to release the adapter working directory")?;
     let adapter = Adapter {
         paths,
+        workspace,
+        legacy_secrets,
         direct_tools,
         config,
         broker: Mutex::new(None),
@@ -301,6 +334,8 @@ type BrokerClient = RunningService<RoleClient, ()>;
 
 struct Adapter {
     paths: RuntimePaths,
+    workspace: PathBuf,
+    legacy_secrets: Option<PathBuf>,
     direct_tools: bool,
     config: Config,
     broker: Mutex<Option<Arc<BrokerClient>>>,
@@ -317,7 +352,14 @@ impl Adapter {
             client.cancellation_token().cancel();
             *current = None;
         }
-        let stream = connect_current_broker(&self.paths, self.direct_tools, &self.config).await?;
+        let stream = connect_current_broker(
+            &self.paths,
+            self.direct_tools,
+            &self.config,
+            &self.workspace,
+            self.legacy_secrets.as_deref(),
+        )
+        .await?;
         let client = Arc::new(
             timeout(HANDSHAKE_TIMEOUT, ().serve(stream))
                 .await
@@ -454,28 +496,106 @@ async fn connect_current_broker(
     paths: &RuntimePaths,
     direct_tools: bool,
     config: &Config,
+    workspace: &Path,
+    legacy_secrets: Option<&Path>,
 ) -> Result<UnixStream> {
+    if !workspace.is_dir() {
+        bail!(
+            "browser adapter workspace no longer exists: {}",
+            workspace.display()
+        );
+    }
     let deadline = Instant::now() + BROKER_START_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
             bail!("managed browser broker did not become current within {BROKER_START_TIMEOUT:?}");
         }
         let mut stream = connect_or_start(paths, config, deadline).await?;
-        validate_broker_peer(&stream)?;
-        let peer = broker_peer(&stream);
-        match client_handshake(&mut stream, direct_tools, config, Some(&PACKAGE_VERSION)).await? {
+        let pid = peer_pid(&stream)?;
+        match client_handshake(
+            &mut stream,
+            direct_tools,
+            config,
+            Some(&PACKAGE_VERSION),
+            Some(workspace),
+        )
+        .await?
+        {
             ConnectResponse::Accepted => return Ok(stream),
+            ConnectResponse::ConfigMismatch => bail!(CONFIG_MISMATCH),
             ConnectResponse::Restarting => {
                 info!(adapter_version = %*PACKAGE_VERSION, "browser broker restarting for upgrade");
             }
             ConnectResponse::Legacy => {
-                let observed = peer?;
-                if replace_compatible_legacy(paths, config, &observed).await? {
-                    info!(pid = observed.pid, adapter_version = %*PACKAGE_VERSION, "replacing legacy browser broker");
+                // A broker from before the workspace handshake may still
+                // support graceful version negotiation.
+                let Some((response, probe_config)) =
+                    probe_legacy_broker(paths, config, workspace, legacy_secrets, pid).await?
+                else {
+                    continue;
+                };
+                match response {
+                    ConnectResponse::Restarting => {
+                        info!(adapter_version = %*PACKAGE_VERSION, "browser broker restarting for upgrade");
+                    }
+                    ConnectResponse::Legacy => {
+                        let observed = broker_peer(&stream)?;
+                        if replace_compatible_legacy(paths, &probe_config, &observed).await? {
+                            info!(pid, adapter_version = %*PACKAGE_VERSION, "replacing legacy browser broker");
+                        }
+                    }
+                    ConnectResponse::Accepted => {
+                        bail!(
+                            "managed browser broker supports version negotiation but rejected the workspace handshake"
+                        );
+                    }
+                    ConnectResponse::ConfigMismatch => bail!(CONFIG_MISMATCH),
                 }
             }
         }
         sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn probe_legacy_broker(
+    paths: &RuntimePaths,
+    config: &Config,
+    workspace: &Path,
+    legacy_secrets: Option<&Path>,
+    pid: libc::pid_t,
+) -> Result<Option<(ConnectResponse, Config)>> {
+    let mut probe_config = config.clone();
+    loop {
+        let Some(mut probe) = connect_or_absent(&paths.socket).await? else {
+            return Ok(None);
+        };
+        if peer_pid(&probe)? != pid {
+            return Ok(None);
+        }
+        let response = client_handshake(
+            &mut probe,
+            false,
+            &probe_config,
+            Some(&PACKAGE_VERSION),
+            None,
+        )
+        .await?;
+        // Older brokers compared their unnormalized secrets path literally.
+        // Only try that spelling when it resolves in the old broker's cwd.
+        if matches!(
+            response,
+            ConnectResponse::ConfigMismatch | ConnectResponse::Legacy
+        ) && let Some(relative) = legacy_secrets
+            && probe_config.secrets_file == config.secrets_file
+            && peer_workspace(pid).ok().as_deref() == Some(workspace)
+        {
+            probe_config.secrets_file = Some(relative.to_path_buf());
+            if response == ConnectResponse::Legacy {
+                return Ok(Some((response, probe_config)));
+            }
+            continue;
+        }
+        return Ok(Some((response, probe_config)));
     }
 }
 
@@ -569,7 +689,8 @@ async fn replace_compatible_legacy(
         return Ok(false);
     }
     // Connect is understood by every v5 broker and validates its full configuration.
-    if client_handshake(&mut stream, false, config, None).await? != ConnectResponse::Accepted {
+    if client_handshake(&mut stream, false, config, None, None).await? != ConnectResponse::Accepted
+    {
         bail!("legacy browser broker returned an invalid connection response");
     }
     signal_peer(observed, libc::SIGTERM)
@@ -1348,8 +1469,18 @@ async fn serve_connection(
     let Some(request) = server_handshake(&mut stream, &config, &PACKAGE_VERSION).await? else {
         return Ok(true);
     };
-    let compact = match request {
-        HandshakeRequest::Connect { direct_tools, .. } => !direct_tools,
+    let (compact, workspace) = match request {
+        HandshakeRequest::Connect {
+            direct_tools,
+            workspace,
+            ..
+        } => (
+            !direct_tools,
+            match workspace {
+                Some(path) => path,
+                None => peer_workspace(pid)?,
+            },
+        ),
         HandshakeRequest::Release {
             session_id, client, ..
         } => {
@@ -1369,7 +1500,6 @@ async fn serve_connection(
             return Ok(false);
         }
     };
-    let workspace = peer_workspace(pid)?;
     let lifecycle = Arc::new(ConnectionLifecycle::default());
     let service = Connection {
         proxy: proxy.clone(),
@@ -1404,6 +1534,7 @@ enum ConnectResponse {
     Accepted,
     Restarting,
     Legacy,
+    ConfigMismatch,
 }
 
 async fn client_handshake(
@@ -1411,6 +1542,7 @@ async fn client_handshake(
     direct_tools: bool,
     config: &Config,
     version: Option<&Version>,
+    workspace: Option<&Path>,
 ) -> Result<ConnectResponse> {
     timeout(HANDSHAKE_TIMEOUT, async {
         let written = write_handshake(
@@ -1419,6 +1551,7 @@ async fn client_handshake(
                 direct_tools,
                 version: version.cloned(),
                 config: config.clone(),
+                workspace: workspace.map(Path::to_owned),
             },
         )
         .await;
@@ -1430,10 +1563,11 @@ async fn client_handshake(
         }
         match stream.read_u8().await {
             Ok(ACCEPTED_RESPONSE) => Ok(ConnectResponse::Accepted),
-            Ok(CONFIG_MISMATCH_RESPONSE) => {
-                bail!("browser configuration does not match the running managed broker")
-            }
+            Ok(CONFIG_MISMATCH_RESPONSE) => Ok(ConnectResponse::ConfigMismatch),
             Ok(RESTARTING_RESPONSE) if version.is_some() => Ok(ConnectResponse::Restarting),
+            Ok(WORKSPACE_REJECTED_RESPONSE) => {
+                bail!("browser adapter workspace is no longer an absolute directory")
+            }
             Ok(_) => bail!("browser broker rejected MCP adapter"),
             Err(error)
                 if version.is_some()
@@ -1459,16 +1593,37 @@ async fn server_handshake(
     broker_version: &Version,
 ) -> Result<Option<HandshakeRequest>> {
     timeout(HANDSHAKE_TIMEOUT, async {
-        let request = read_handshake(stream).await?;
-        let request_config = match &request {
+        let mut request = read_handshake(stream).await?;
+        let request_config = match &mut request {
             HandshakeRequest::Connect { config, .. } | HandshakeRequest::Release { config, .. } => {
                 config
             }
         };
+        if request_config != config
+            && request_config
+                .secrets_file
+                .as_deref()
+                .is_some_and(Path::is_relative)
+        {
+            resolve_secrets_file(request_config, &peer_workspace(peer_pid(stream)?)?)?;
+        }
         if request_config != config {
             stream.write_u8(CONFIG_MISMATCH_RESPONSE).await?;
             stream.flush().await?;
-            bail!("browser configuration does not match the running managed broker");
+            bail!(CONFIG_MISMATCH);
+        }
+        if let HandshakeRequest::Connect {
+            workspace: Some(path),
+            ..
+        } = &request
+            && (!path.is_absolute() || !path.is_dir())
+        {
+            stream.write_u8(WORKSPACE_REJECTED_RESPONSE).await?;
+            stream.flush().await?;
+            bail!(
+                "browser adapter workspace is not an absolute directory: {}",
+                path.display()
+            );
         }
         if let HandshakeRequest::Connect {
             version: Some(version),
@@ -1495,6 +1650,7 @@ enum HandshakeRequest {
         direct_tools: bool,
         version: Option<Version>,
         config: Config,
+        workspace: Option<PathBuf>,
     },
     Release {
         session_id: String,
@@ -1510,9 +1666,12 @@ async fn write_handshake(stream: &mut UnixStream, request: &HandshakeRequest) ->
             direct_tools,
             version,
             config,
+            workspace,
         } => {
             stream
-                .write_u8(if version.is_some() {
+                .write_u8(if workspace.is_some() {
+                    WORKSPACE_CONNECT_HANDSHAKE
+                } else if version.is_some() {
                     VERSIONED_CONNECT_HANDSHAKE
                 } else {
                     CONNECT_HANDSHAKE
@@ -1523,6 +1682,14 @@ async fn write_handshake(stream: &mut UnixStream, request: &HandshakeRequest) ->
             }
             stream.write_u8(u8::from(*direct_tools)).await?;
             write_config(stream, config).await?;
+            if let Some(path) = workspace {
+                let bytes = path.as_os_str().as_bytes();
+                if version.is_none() || !path.is_absolute() || bytes.len() > MAX_WORKSPACE_BYTES {
+                    bail!("invalid browser adapter workspace");
+                }
+                stream.write_u16(bytes.len() as u16).await?;
+                stream.write_all(bytes).await?;
+            }
         }
         HandshakeRequest::Release {
             session_id,
@@ -1556,8 +1723,8 @@ async fn read_handshake(stream: &mut UnixStream) -> Result<HandshakeRequest> {
         bail!("invalid browser broker handshake");
     }
     match stream.read_u8().await? {
-        kind @ (CONNECT_HANDSHAKE | VERSIONED_CONNECT_HANDSHAKE) => {
-            let version = if kind == VERSIONED_CONNECT_HANDSHAKE {
+        kind @ (CONNECT_HANDSHAKE | VERSIONED_CONNECT_HANDSHAKE | WORKSPACE_CONNECT_HANDSHAKE) => {
+            let version = if kind != CONNECT_HANDSHAKE {
                 let version =
                     read_bounded_string(stream, MAX_VERSION_BYTES, "adapter version").await?;
                 Some(Version::parse(&version).context("invalid adapter version")?)
@@ -1569,10 +1736,23 @@ async fn read_handshake(stream: &mut UnixStream) -> Result<HandshakeRequest> {
                 1 => true,
                 _ => bail!("invalid browser tool mode"),
             };
+            let config = read_config(stream).await?;
+            let workspace = if kind == WORKSPACE_CONNECT_HANDSHAKE {
+                let length = usize::from(stream.read_u16().await?);
+                if length == 0 || length > MAX_WORKSPACE_BYTES {
+                    bail!("invalid browser adapter workspace length");
+                }
+                let mut bytes = vec![0; length];
+                stream.read_exact(&mut bytes).await?;
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+            } else {
+                None
+            };
             Ok(HandshakeRequest::Connect {
                 direct_tools,
                 version,
-                config: read_config(stream).await?,
+                config,
+                workspace,
             })
         }
         kind @ (RELEASE_HANDSHAKE | CODEX_RELEASE_HANDSHAKE) => {
@@ -1651,7 +1831,7 @@ async fn expect_acceptance(stream: &mut UnixStream, action: &str) -> Result<()> 
     match stream.read_u8().await? {
         ACCEPTED_RESPONSE => Ok(()),
         CONFIG_MISMATCH_RESPONSE => {
-            bail!("browser configuration does not match the running managed broker")
+            bail!(CONFIG_MISMATCH)
         }
         _ => bail!("browser broker rejected {action}"),
     }
@@ -1806,6 +1986,8 @@ mod tests {
                 socket: PathBuf::new(),
                 lock: PathBuf::new(),
             },
+            workspace: PathBuf::from("/"),
+            legacy_secrets: None,
             direct_tools: false,
             config: Cli::try_parse_from(["browser-mcp", "--headless=true"])
                 .unwrap()
@@ -1962,6 +2144,8 @@ mod tests {
                 socket: PathBuf::new(),
                 lock: PathBuf::new(),
             },
+            workspace: PathBuf::from("/"),
+            legacy_secrets: None,
             direct_tools: false,
             config: Cli::try_parse_from(["browser-mcp", "--headless=true"])
                 .unwrap()
@@ -2273,9 +2457,10 @@ mod tests {
             let serving = tokio::spawn(async move {
                 server_handshake(&mut server, &server_config, &server_version).await
             });
-            let response = client_handshake(&mut client, false, &config, Some(&adapter_version))
-                .await
-                .expect("negotiate versioned connection");
+            let response =
+                client_handshake(&mut client, false, &config, Some(&adapter_version), None)
+                    .await
+                    .expect("negotiate versioned connection");
             let request = serving
                 .await
                 .expect("join broker handshake")
@@ -2313,11 +2498,88 @@ mod tests {
             );
         });
         assert_eq!(
-            client_handshake(&mut client, false, &config, Some(&Version::new(2, 0, 0)))
-                .await
-                .expect("detect legacy broker"),
+            client_handshake(
+                &mut client,
+                false,
+                &config,
+                Some(&Version::new(2, 0, 0)),
+                None
+            )
+            .await
+            .expect("detect legacy broker"),
             ConnectResponse::Legacy
         );
         serving.await.expect("join legacy broker");
+    }
+
+    #[tokio::test]
+    async fn workspace_handshake_preserves_the_adapter_project() -> Result<()> {
+        let config = Cli::try_parse_from(["browser-mcp", "--headless=true"])?.config;
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut client, mut server) = UnixStream::pair()?;
+        let (response, request) = tokio::join!(
+            client_handshake(
+                &mut client,
+                true,
+                &config,
+                Some(&PACKAGE_VERSION),
+                Some(workspace)
+            ),
+            server_handshake(&mut server, &config, &PACKAGE_VERSION),
+        );
+        assert_eq!(response?, ConnectResponse::Accepted);
+        assert!(matches!(
+            request?,
+            Some(HandshakeRequest::Connect { direct_tools: true, workspace: Some(path), .. })
+                if path == workspace
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removed_workspace_is_rejected_without_triggering_legacy_upgrade() -> Result<()> {
+        let config = Cli::try_parse_from(["browser-mcp", "--headless=true"])?.config;
+        let path = Path::new("/dev/null").join("removed-workspace");
+        let (mut client, mut server) = UnixStream::pair()?;
+        let (response, request) = tokio::join!(
+            client_handshake(
+                &mut client,
+                true,
+                &config,
+                Some(&PACKAGE_VERSION),
+                Some(&path)
+            ),
+            server_handshake(&mut server, &config, &PACKAGE_VERSION),
+        );
+        assert!(response.unwrap_err().to_string().contains("workspace"));
+        assert!(matches!(request, Err(error) if error.to_string().contains("workspace")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_accepts_the_legacy_relative_secrets_spelling() -> Result<()> {
+        let mut legacy = Cli::try_parse_from(["browser-mcp", "--headless=true"])?.config;
+        legacy.secrets_file = Some(PathBuf::from("./secrets.json"));
+        let mut resolved = legacy.clone();
+        resolve_secrets_file(&mut resolved, &std::env::current_dir()?)?;
+        assert_eq!(
+            legacy.secrets_file.as_deref().unwrap().as_os_str(),
+            "./secrets.json"
+        );
+        let (mut client, mut server) = UnixStream::pair()?;
+        write_handshake(
+            &mut client,
+            &HandshakeRequest::Release {
+                session_id: "session".into(),
+                client: SessionClient::OpenCode,
+                config: legacy,
+            },
+        )
+        .await?;
+        assert!(matches!(
+            server_handshake(&mut server, &resolved, &PACKAGE_VERSION).await?,
+            Some(HandshakeRequest::Release { .. })
+        ));
+        Ok(())
     }
 }
