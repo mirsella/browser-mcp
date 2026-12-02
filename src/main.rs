@@ -22,7 +22,7 @@ use rmcp::model::{ListRootsResult, Root};
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{
-        CallToolRequest, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientInfo,
+        CallToolRequest, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
         ClientRequest, ContentBlock, Implementation, JsonObject, PingRequest, ServerResult, Tool,
     },
     service::{PeerRequestOptions, RequestContext, RunningService},
@@ -38,7 +38,7 @@ use tokio::{
 use tracing::{error, info, warn};
 
 const INTERNAL_URL: &str = "about:blank";
-const DEVTOOLS_PACKAGE: &str = "chrome-devtools-mcp@1.13.0";
+const DEVTOOLS_PACKAGE: &str = "chrome-devtools-mcp@1.14.0";
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the worker may keep omitting an exact CDP-created tab from
@@ -798,8 +798,8 @@ struct DownstreamClient {
 
 #[allow(deprecated)]
 impl ClientHandler for DownstreamClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::new(
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
             ClientCapabilities::builder().enable_roots().build(),
             Implementation::new("browser-mcp", env!("CARGO_PKG_VERSION")),
         )

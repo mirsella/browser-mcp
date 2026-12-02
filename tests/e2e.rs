@@ -887,10 +887,10 @@ async fn recovers_from_browser_worker_and_broker_process_deaths() {
         .unwrap();
     let writer_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, writer_pid, 0) as i32 };
     assert!(writer_pidfd >= 0);
-    let writer_exit = tokio::io::unix::AsyncFd::new(unsafe {
-        <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(writer_pidfd)
-    })
-    .unwrap();
+    let writer_pidfd =
+        unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(writer_pidfd) };
+    // The registration owns the pidfd, whose descriptor stays valid until drop.
+    let writer_exit = unsafe { tokio::io::unix::AsyncFd::register(writer_pidfd) }.unwrap();
 
     // Broker death leaves the upstream stdio connection and surviving browser intact.
     let old_pid = broker_pid(&socket).await;
@@ -1945,7 +1945,8 @@ async fn interrupted_worker_is_replaced_without_replaying_the_action() {
         std::io::Error::last_os_error()
     );
     let pidfd: std::os::fd::OwnedFd = unsafe { std::os::fd::FromRawFd::from_raw_fd(pidfd) };
-    let exited = tokio::io::unix::AsyncFd::new(pidfd).unwrap();
+    // The registration owns the pidfd, whose descriptor stays valid until drop.
+    let exited = unsafe { tokio::io::unix::AsyncFd::register(pidfd) }.unwrap();
     let result = client.call_tool(request("dispatch", "opencode-recovery", json!({
         "action": "evaluate_script", "arguments": {"function": "async () => { await new Promise(() => {}); }"}
     }))).await.unwrap();
