@@ -112,8 +112,11 @@ Run names have a condition label and seed, such as `ours-current-1`,
 `ours-guidance-2`, or `browser-use-1`. Seeds 1 and 2 select paired fixture
 cases. Generate temporary project configuration with `config --root=<root>
 --labels=ours-current,ours-guidance --condition=ours-guidance --seed=1
---ours-current=<binary> --ours-guidance=<binary>`. Merge it without
-overwriting existing configuration. Each run gets its own profile and an
+--ours-current=<binary> --ours-guidance=<binary>`. Servers default to native
+compact tools; add `--codemode=true` to expose them through OpenCode Code Mode
+and `--direct-tools=true` for one tool per action, which together match the
+plugin's default. Labels must not collide with these flags. Merge the
+configuration without overwriting existing settings. Each run gets its own profile and an
 allocated CDP port. Restore the configuration and collect the fixture process
 when finished.
 

@@ -92,7 +92,7 @@ if (mode === "site") {
     });
     command = [resolve(options.binary), "--profile", `${root}/${options.run}-profile`, "--headless",
       "--browser-executable", options.browser ?? "/usr/bin/chromium", "--cdp-port", String(port),
-      "--operation-seconds", "45", "--idle-minutes", "5"];
+      "--operation-seconds", "45", "--idle-minutes", "5", ...(options["direct-tools"] === "true" ? ["--direct-tools"] : [])];
   }
   if (!Array.isArray(command) || !command.length || command.some(arg => typeof arg !== "string")) throw new Error("command must contain a JSON argv array");
   const child = Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -157,11 +157,16 @@ if (mode === "site") {
   if (!labels.includes(condition)) throw new Error("condition must be included in labels");
   if (options.seed && options.seed !== "1" && options.seed !== "2") throw new Error("seed must be 1 or 2");
   if (options.command && !options.seed) throw new Error("External commands require one --seed and a fresh profile for that run");
+  for (const flag of ["codemode", "direct-tools"]) {
+    if (![undefined, "true", "false"].includes(options[flag])) throw new Error(`${flag} must be true or false`);
+  }
+  const codemode = options.codemode === "true";
+  const directTools = options["direct-tools"] === "true" ? ["--direct-tools=true"] : [];
   const servers: Record<string, unknown> = { browser: { disabled: true }, "context7-broker": { disabled: true }, composio: { disabled: true } };
   for (const label of labels) for (const seed of [1, 2]) {
-    servers[`browser_trial_${label.replaceAll("-", "_")}_${seed}`] = { type: "local", codemode: false, disabled: label !== condition || !!options.seed && options.seed !== String(seed),
+    servers[`browser_trial_${label.replaceAll("-", "_")}_${seed}`] = { type: "local", codemode, disabled: label !== condition || !!options.seed && options.seed !== String(seed),
       command: ["bun", resolve(process.argv[1]), "mcp", `--root=${root}`, `--binary=${resolve(options[label] ?? `${root}/bin/${label}`)}`,
-        `--label=${label}`, `--run=${label}-${seed}`, ...(options.command ? [`--command=${resolve(options.command)}`, `--backend=${options.backend ?? "ours"}`] : [])], timeout: { startup: 30_000, catalog: 30_000, execution: 60_000 } };
+        `--label=${label}`, `--run=${label}-${seed}`, ...directTools, ...(options.command ? [`--command=${resolve(options.command)}`, `--backend=${options.backend ?? "ours"}`] : [])], timeout: { startup: 30_000, catalog: 30_000, execution: 60_000 } };
   }
   console.log(JSON.stringify({ $schema: "https://opencode.ai/v2/config.json", mcp: { servers } }, null, 2));
 } else if (mode === "prompt") {

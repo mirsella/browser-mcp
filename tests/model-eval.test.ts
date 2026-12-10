@@ -1,10 +1,21 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { resolve } from "node:path";
-import { chmodSync } from "node:fs";
+import { chmodSync, rmSync } from "node:fs";
+
+// Each test's experiment root, removed afterwards so runs don't accumulate.
+const roots: string[] = [];
+const scratch = (name: string) => {
+  const root = resolve(`.scratch/${name}-${process.pid}`);
+  roots.push(root);
+  return root;
+};
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 for (const mode of ["exit", "signal"] as const) {
   test(`model adapter drains worker output and propagates ${mode}`, async () => {
-    const root = resolve(`.scratch/model-adapter-${mode}-${process.pid}`);
+    const root = scratch(`model-adapter-${mode}`);
     const binary = `${root}/worker`;
     const marker = `${root}/stopped`;
     await Bun.write(binary, `#!/usr/bin/env bun
@@ -52,7 +63,7 @@ for await (const chunk of Bun.stdin.stream()) {}
 }
 
 test("model fixture rejects wrong orders, fails the first valid attempt, and records the retry", async () => {
-  const root = resolve(`.scratch/model-eval-selftest-${process.pid}`);
+  const root = scratch("model-eval-selftest");
   const child = Bun.spawn(["bun", "scripts/browser-model-eval.ts", "site", "--port=0",
     `--root=${root}`], { stdout: "pipe", stderr: "pipe" });
   try {
@@ -114,7 +125,7 @@ test("model fixture rejects wrong orders, fails the first valid attempt, and rec
 }, 10_000);
 
 test("code trials support named conditions and audit scores without dispatch or session metadata", async () => {
-  const root = resolve(`.scratch/model-code-selftest-${process.pid}`);
+  const root = scratch("model-code-selftest");
   const run = "browser-use-1";
   const invoke = async (...args: string[]) => {
     const child = Bun.spawn(["bun", "scripts/browser-model-eval.ts", ...args, `--root=${root}`], { stdout: "pipe", stderr: "pipe" });
@@ -159,7 +170,7 @@ test("code trials support named conditions and audit scores without dispatch or 
 });
 
 test("external MCP command preserves code calls without an OpenCode session identity", async () => {
-  const root = resolve(`.scratch/model-external-${process.pid}`);
+  const root = scratch("model-external");
   const worker = `${root}/worker.ts`;
   const command = `${root}/command.json`;
   await Bun.write(worker, `import { createInterface } from "node:readline";
