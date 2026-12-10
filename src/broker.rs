@@ -61,10 +61,30 @@ const CONFIG_MISMATCH: &str = "browser configuration does not match the running 
 const MAX_VERSION_BYTES: usize = 256;
 const MAX_WORKSPACE_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
+/// Package version with the build stamp as SemVer build metadata. Older
+/// brokers ignore the metadata; newer ones use it to replace an equal-version
+/// broker running an older build.
 static PACKAGE_VERSION: LazyLock<Version> = LazyLock::new(|| {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("package version must be valid SemVer")
+    let mut version =
+        Version::parse(env!("CARGO_PKG_VERSION")).expect("package version must be valid SemVer");
+    version.build = semver::BuildMetadata::new(env!("BROWSER_MCP_BUILD"))
+        .expect("build stamp must be valid SemVer metadata");
+    version
 });
 
+/// Whether an adapter should replace the running broker: a higher version, or
+/// the same version from a later build. Missing stamps count as oldest, so two
+/// binaries never take turns restarting the broker.
+fn supersedes(adapter: &Version, broker: &Version) -> bool {
+    let stamp = |version: &Version| version.build.as_str().parse::<u64>().unwrap_or(0);
+    match adapter.cmp_precedence(broker) {
+        CmpOrdering::Greater => true,
+        CmpOrdering::Equal => stamp(adapter) > stamp(broker),
+        CmpOrdering::Less => false,
+    }
+}
+
+// Argument-based routing for older OpenCode plugins; current ones send `_meta`.
 pub(super) const SESSION_KEY: &str = "__opencode_session_id";
 pub(super) const CODEX_SESSION_KEY: &str = "__codex_session_id";
 const SESSION_META_KEY: &str = "ai.opencode/sessionID";
@@ -1128,7 +1148,7 @@ fn route_request(
         (None, Some(id), None) => (SessionClient::OpenCode, id),
         (None, None, Some(id)) => (SessionClient::Codex, id),
         (None, None, None) => bail!(
-            "browser call is missing host session identity; use OpenCode MCP session metadata or the OpenCode/Codex routing hooks"
+            "browser call is missing host session identity; use OpenCode MCP session metadata (_meta) or the Codex routing hooks"
         ),
         _ => bail!("browser call contains conflicting agent session identifiers"),
     };
@@ -1316,6 +1336,7 @@ impl ServerHandler for Connection {
                 .into());
             }
         };
+        let typed_action = (!self.compact).then(|| request.name.clone());
         let budget = tool_budget(&request.name, self.proxy.operation_timeout);
         let span = tracing::info_span!("browser_request", request_id = ?context.id, tool = %request.name, session_id = tracing::field::Empty);
         let result: Result<_> = bounded_request(budget, &context, async {
@@ -1372,9 +1393,7 @@ impl ServerHandler for Connection {
                 }
             }
             if !self.compact && request.name == "batch" {
-                bail!(
-                    "batch is unavailable with per-action/direct permissions; call individual tools"
-                );
+                bail!("batch is unavailable in direct-tools mode; call individual tools");
             }
             let tool =
                 browser_tool(&catalog.tools, &request.name).context("unknown browser action")?;
@@ -1400,12 +1419,13 @@ impl ServerHandler for Connection {
         })
         .instrument(span)
         .await;
-        Ok(
-            super::responses::model_result(result.unwrap_or_else(|error| {
+        Ok(super::responses::model_result(
+            result.unwrap_or_else(|error| {
                 CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))])
-            }))
-            .into(),
+            }),
+            typed_action.as_deref(),
         )
+        .into())
     }
 }
 
@@ -1454,7 +1474,16 @@ fn browser_server_info() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::from_build_env())
         .with_instructions(
-            "Controls a shared Chromium-family browser with connection-isolated pages.".to_owned(),
+            "Drives the user's shared Chromium browser; each conversation owns its pages (p1, p2, ...).\n\
+             Common calls: new_page({url}), navigate_page({url}), take_snapshot({find, interactive, maxLines}), \
+             click({uid}), fill({uid, value}), fill_form({elements: [{uid, value}]}), press_key({key}), \
+             wait_for({text: [\"...\"]}), evaluate_script({function: \"() => ...\"}), list_pages(), close_page({page}).\n\
+             Loop: reuse the current page, navigate, snapshot for element UIDs, act, then verify on the page.\n\
+             Keep output small: scope snapshots, and extract data with evaluate_script returning only the \
+             fields you need (from code, its result is {value}). UIDs expire on navigation; re-snapshot when one is missing.\n\
+             For logins or CAPTCHAs, handoff({mode: \"start\"}), end your turn, and resume after the user \
+             confirms. Close pages you opened."
+                .to_owned(),
         )
 }
 
@@ -1629,7 +1658,7 @@ async fn server_handshake(
             version: Some(version),
             ..
         } = &request
-            && version.cmp_precedence(broker_version) == CmpOrdering::Greater
+            && supersedes(version, broker_version)
         {
             stream.write_u8(RESTARTING_RESPONSE).await?;
             stream.flush().await?;
@@ -1939,6 +1968,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn newer_builds_of_the_same_version_replace_the_broker() {
+        let v = |text: &str| Version::parse(text).unwrap();
+        assert!(supersedes(&v("2.1.11"), &v("2.1.10+900")));
+        assert!(supersedes(&v("2.1.10+901"), &v("2.1.10+900")));
+        assert!(supersedes(&v("2.1.10+1"), &v("2.1.10")));
+        assert!(!supersedes(&v("2.1.10+900"), &v("2.1.10+900")));
+        assert!(!supersedes(&v("2.1.10+899"), &v("2.1.10+900")));
+        assert!(!supersedes(&v("2.1.10"), &v("2.1.10+1")));
+        assert!(!supersedes(&v("2.1.9+999"), &v("2.1.10+1")));
+        assert!(!PACKAGE_VERSION.build.is_empty());
+    }
 
     fn session_meta(id: impl Into<Value>) -> RequestMetaObject {
         let mut meta = RequestMetaObject::default();

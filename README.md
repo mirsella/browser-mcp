@@ -138,48 +138,69 @@ dispatch has one approval rule for all actions.
 The plugin:
 
 - registers and enables the packaged browser MCP adapter;
-- injects the active OpenCode session ID after model argument generation;
-- exposes compact browser tools unless existing permissions require direct tools;
+- exposes the browser actions through OpenCode Code Mode by default;
 - releases owned tabs when an OpenCode session is deleted;
 - registers the bundled browser automation skill when the server is enabled.
 
 The adapter preserves OpenCode's MCP request metadata and routes calls by
-`_meta["ai.opencode/sessionID"]`, including calls that bypass the plugin tool
-hook. Legacy plugin routing and Codex hooks remain supported. Conflicting or
+`_meta["ai.opencode/sessionID"]`, for direct and Code Mode calls alike. Legacy plugin routing and Codex hooks remain supported. Conflicting or
 missing identities fail closed; unidentified callers never share a browser
 session. The broker still binds each session to its original workspace and
 keeps tab ownership separate.
 
-OpenCode sees two compact tools by default:
+By default the server is registered with `codemode: true` and one tool per
+action. Agents call them inside OpenCode's `execute` tool as
+`tools.browser.<action>(args)`, for example
+`await tools.browser.new_page({ url: "https://example.com" })`. Code Mode loads
+schemas on demand, so the full action set costs no upfront context. The server
+instructions list the common call shapes, and every tool and parameter
+description is kept short so `search({ namespace: "browser" })` returns the
+whole catalog without wasting context.
+
+Agents save the most context by doing work inside the script: extract data
+with `evaluate_script` and return only the fields needed, rather than returning
+raw snapshots.
+
+Direct tools declare output schemas for the results scripts use most:
+`evaluate_script` returns `{ value }`, `list_pages` returns `{ pages }`, and
+`list_console_messages` and `list_network_requests` return `{ messages }` or
+`{ requests }` with `hasNextPage`. Hosts that run tools from code pass these
+objects to the script; other actions return text. Typed results larger than
+32 KiB come back as an error that asks for less data.
+
+With Code Mode disabled, the server appears on the native tool list as two
+compact tools instead:
 
 - `browser_dispatch` executes one browser action.
 - `browser_help` lists actions or loads one action schema.
-
-If the plugin detects per-action `browser_*` permission or tool rules, it uses
-direct tools so those policies continue to work.
 
 Settings:
 
 - `enabled` (default `true`): start the server and load the skill. Set it to
   `false` to disable both. An explicit `mcp.servers.browser` entry takes precedence.
-- `compactTools` (default `true`): keep `browser_dispatch` and `browser_help`
-  instead of the direct tools. Set it to `false` to always use direct tools:
+- `codemode` (default `true`): expose the browser through Code Mode. Set it to
+  `false` to put the tools on the native tool list:
 
 ```json
 {
   "$schema": "https://opencode.ai/v2/config.json",
   "plugins": [
-    { "package": "@mirsella/browser-mcp", "options": { "compactTools": false } }
+    { "package": "@mirsella/browser-mcp", "options": { "codemode": false } }
   ]
 }
 ```
 
+- `compactTools` (default: the opposite of `codemode`): use `browser_dispatch`
+  and `browser_help` instead of one tool per action.
+
 ## Agent workflow and context
 
-The initial MCP catalog remains two tools. Help returns one short signature and
+The compact catalog is two tools. Help returns one short signature and
 argument schema. Structured upstream data is validated internally, then the
-agent receives one readable copy plus any images. Text is limited to 32 KiB with
-an explicit truncation notice. Network and console lists default to 50 entries.
+agent receives one readable copy plus any images. Direct tools add a typed copy
+for the actions listed above. Text is limited to 32 KiB with an explicit
+truncation notice; a typed copy over 32 KiB is an error. Network and console
+lists default to 50 entries.
 
 - `list_pages` exposes stable session-local handles such as `p1`. `select_page`
   changes current; optional `page` on scoped actions targets another owned page

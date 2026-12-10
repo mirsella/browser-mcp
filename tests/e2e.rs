@@ -189,6 +189,9 @@ fn runtime_command_for(
     let mut command = Command::new(executable);
     command
         .env("XDG_RUNTIME_DIR", runtime)
+        // Keep diagnostics out of the developer's real state directory; tests
+        // that inspect logs override this with their own path.
+        .env("XDG_STATE_HOME", runtime.join("state"))
         .env("OPENCODE_BROWSER_PROFILE", profile)
         .env("OPENCODE_BROWSER_CDP_PORT", port.to_string())
         .env("OPENCODE_BROWSER_DISABLE_CRASH_REPORTER", "true")
@@ -959,7 +962,7 @@ async fn recovers_from_browser_worker_and_broker_process_deaths() {
         0o600
     );
     let empty = call_ok(&a, "list_pages", "crash-a", json!({})).await;
-    assert!(empty.structured_content.is_none());
+    assert_eq!(empty.structured_content, Some(json!({"pages": []})));
     assert_eq!(text(&empty).trim(), "## Pages\n-");
     assert_ne!(
         browser_json(port, "version").await["webSocketDebuggerUrl"],
@@ -997,7 +1000,7 @@ async fn recovers_from_browser_worker_and_broker_process_deaths() {
     wait_for_profile_lease(&profile).await;
     wait_for_browser_exit(port).await;
     let empty = call_ok(&b, "list_pages", "crash-b", json!({})).await;
-    assert!(empty.structured_content.is_none());
+    assert_eq!(empty.structured_content, Some(json!({"pages": []})));
     assert_eq!(text(&empty).trim(), "## Pages\n-");
     call_ok(
         &a,
@@ -1013,7 +1016,7 @@ async fn recovers_from_browser_worker_and_broker_process_deaths() {
     kill_process(browser_process_id(port).await, libc::SIGKILL);
     wait_for_browser_exit(port).await;
     let empty = call_ok(&a, "list_pages", "crash-a", json!({})).await;
-    assert!(empty.structured_content.is_none());
+    assert_eq!(empty.structured_content, Some(json!({"pages": []})));
     assert_eq!(text(&empty).trim(), "## Pages\n-");
 
     a.cancel().await.unwrap();

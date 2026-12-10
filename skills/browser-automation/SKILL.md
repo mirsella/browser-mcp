@@ -1,46 +1,60 @@
 ---
 name: browser-automation
-description: Use browser automation to inspect or interact with websites, test rendered interfaces, capture screenshots, and diagnose console or network behavior.
+description: Drives a real Chromium browser to read rendered pages, fill forms, click through flows, take screenshots, and inspect console or network traffic. Use for sites that need JavaScript, a login, or interaction, for verifying a web UI, or when plain HTTP fetching returns empty or blocked pages.
 ---
 
 # Browser Automation
 
-Use these tools for rendered state, authentication, interaction, accessibility,
-layout, screenshots, console output and network traffic.
+Common actions: `new_page({ url })`, `navigate_page({ url })` (or
+`{ type: "back" }`), `take_snapshot({ find, interactive, maxLines })`,
+`click({ uid })`, `fill({ uid, value })`, `fill_form({ elements: [{ uid, value }] })`,
+`press_key({ key })`, `wait_for({ text: ["…"] })`,
+`evaluate_script({ function: "() => …" })`, `take_screenshot()`,
+`list_pages()`, `close_page({ page })`.
 
-OpenCode exposes `browser_help` and `browser_dispatch`; Codex namespaces `help`
-and `dispatch` under this plugin. First call help without an action to discover
-available names; use only listed actions. Help also loads one argument schema.
-Dispatch takes `{ "action": "navigate_page", "arguments": { "url": "https://example.com" } }`.
-Put every action field inside `arguments`. Load help when a signature is unclear.
-Direct action tools, when present, use the same workflow. `batch` is compact-only.
+With only `help` and `dispatch` tools, call help with an action name for its
+schema. `batch` (that mode only) runs up to 8 known steps and stops at the first
+error; never replay a partial batch blindly. Codex subagents share their
+parent's tabs, so coordinate with explicit `page` handles.
 
-The host supplies conversation identity. Never add routing fields. Codex
-subagents share their parent's tabs; coordinate using explicit `page` handles.
+## Keep context small
 
-1. Reuse the current page. Open `new_page` only for simultaneous work (default cap 5), and close temporary pages when done. New pages default to background.
-2. Inspect before acting. `take_snapshot` supports `find`, `within` a UID, `interactive`, `diff`, and `maxLines` (default 300, maximum 2000). Search or scope large pages instead of repeatedly requesting the full tree. Diff cannot be combined with filters.
-3. Copy UIDs exactly. They include a worker prefix; refresh after navigation, worker replacement or missing elements. File exports are diagnostic dumps with upstream UIDs; obtain actionable UIDs from an inline snapshot.
-4. Prefer `fill_form` for several inputs: `arguments: {"elements":[{"uid":"<snapshot UID>","value":"text"}]}`. Values are strings; use the displayed option text for selects. Load help before guessing other argument shapes. Use `batch` for up to 8 already-understood steps, with a snapshot only on the last step. It stops on error; inspect completed/not-run counts and never replay a partially completed batch blindly.
-5. Verify the observable result. A successful tool call alone does not prove the intended effect. Input actions omit snapshots unless requested; inspect when the result matters. When the visible confirmation supplies the requested facts, stop. An order ID and total in a confirmation are receipt data; a separate page labelled "Receipt" is unnecessary. Use `wait_for` for an expected change, not a guessed extra section or success screen.
+Every result you return lands in context; snapshots and network lists are large.
 
-`list_pages` shows session-local `p1`, `p2`, etc. `select_page` changes current;
-`page` on scoped actions targets an owned page without changing current. Unknown
-or closed handles fail. Selecting does not focus the window unless requested.
+- Extract with `evaluate_script` and return only the fields you need, for
+  example `() => [...document.querySelectorAll(".item")].map(e => ({name: e.querySelector("h2")?.innerText, price: e.querySelector(".price")?.innerText}))`.
+- When you call the tools from code, filter results there and return a summary.
+  `evaluate_script` gives `{value}`, `list_pages` gives `{pages}`, and the
+  console and network lists give `{messages}` / `{requests}` plus
+  `hasNextPage`; other tools return text.
+- Scope snapshots with `find` (text search), `within` (a UID), `interactive`,
+  `diff`, or `maxLines` (default 300). Don't take a full snapshot again just to
+  find one element.
+- Console and network lists default to 50 entries; filter or paginate them.
+  Export large bodies to files instead of reading them inline.
 
-Scroll with `press_key` (`PageDown`, `PageUp`, `Home`, `End`). Use screenshots for visual work. Console and network lists default to 50 entries;
-paginate or narrow them. Export large request/response bodies to workspace files.
-Text responses are bounded to 32 KiB; truncation is explicit. Images remain intact.
+## Working a page
 
-For login or other user work, `handoff` start focuses the exact headed page and
-pauses automation on it. End the turn and request the user's work. Finish only
-after confirmation, then take a fresh snapshot. Other owned pages remain usable.
+1. Reuse the current page. Use `new_page` only for parallel work (default limit
+   5) and close the pages you opened when you finish. `list_pages` shows your
+   `p1`, `p2` and so on; `page` on an action targets one without switching.
+2. Take a snapshot before acting, and copy UIDs exactly. UIDs expire after
+   navigation; take a new snapshot when one is missing.
+3. Fill several inputs with
+   `fill_form({ elements: [{ uid, value }] })`. Values are strings, and selects
+   take the displayed option text.
+4. Scroll with `press_key` (`PageDown`, `End`). Use `wait_for` for an expected
+   text instead of guessing at delays.
+5. Check the result on the page: a successful call doesn't prove the effect.
+   Stop once the page shows what was asked for.
 
-`status` observes without launching a browser or worker. CLI `doctor` diagnoses
-configuration. Ordinary action errors retain healthy workers; interrupted actions
-may have happened and are never replayed automatically.
+## Users, errors, secrets
 
-`fill_secret`, when configured, accepts a secret name and input UID; it checks an
-allowed HTTPS top-level origin and returns no value. Do not read the filled value.
-Recording tools appear only when explicitly enabled; stop recordings before
-cleanup. There is no automatic capture, HAR export, or rolling recorder.
+- Logins, CAPTCHAs or anything only the user can do: call `handoff` with
+  `mode: "start"`, end your turn, and after the user confirms, call `handoff`
+  with `mode: "finish"` and take a new snapshot.
+- `status` reports state without launching anything. An interrupted action may
+  already have run, so check the page before you retry it.
+- `fill_secret` (when configured) types a named secret into an input UID on an
+  allowed HTTPS origin. Never read the value back.
+- Recording tools appear only when enabled. Stop recordings before cleanup.

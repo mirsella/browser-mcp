@@ -2723,13 +2723,29 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(selected.cdp_port, original.cdp_port);
+        assert_ne!(selected.cdp_port, 0);
         assert_eq!(original.cdp_port, listener.local_addr().unwrap().port());
-        assert!(std::net::TcpListener::bind(("127.0.0.1", selected.cdp_port)).is_ok());
         drop(listener);
-        let selected = BrowserSupervisor::select_config(original.clone(), None)
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&selected, &original));
+        // Parallel tests bind ephemeral ports too and can take a freed one back,
+        // so a free configured port must be kept on at least one fresh attempt.
+        let mut kept = false;
+        for _ in 0..20 {
+            let mut config = broker_config(&[]);
+            config.cdp_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let free = Arc::new(config);
+            let selected = BrowserSupervisor::select_config(free.clone(), None)
+                .await
+                .unwrap();
+            if Arc::ptr_eq(&selected, &free) {
+                kept = true;
+                break;
+            }
+        }
+        assert!(kept, "a free configured CDP port must be used unchanged");
     }
 
     async fn mock_browser_endpoint() -> (u16, String, tokio::task::JoinHandle<()>) {

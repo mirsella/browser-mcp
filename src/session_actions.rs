@@ -514,16 +514,7 @@ impl BrowserProxy {
             session.recording = None;
         }
         if secret {
-            let text = result
-                .content
-                .iter()
-                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let confirmed = text
-                .split_once("```json\n")
-                .and_then(|(_, rest)| rest.split_once("\n```"))
-                .and_then(|(value, _)| serde_json::from_str::<Value>(value).ok())
+            let confirmed = responses::evaluate_value(&result)
                 .is_some_and(|value| value.as_str() == Some("ok"));
             return Ok(if result.is_error.unwrap_or(false) || !confirmed {
                 CallToolResult::error(vec![ContentBlock::text(

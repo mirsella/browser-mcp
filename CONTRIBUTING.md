@@ -35,7 +35,9 @@ to exercise headed handoffs and window placement. The compact workflow case
 covers tab selection, UID lifetime, filtered snapshots, diffs, batch failure
 boundaries and human handoffs. `actions::tests::context_budgets_and_pinned_schema_dialect`
 prints static schema/help byte counts; these are not model-success measurements.
-The public pinned tool-schema fixture comes from Chrome DevTools MCP 1.13.0.
+`tests/fixtures/chrome-devtools-mcp.json` pins the upstream tool schemas for
+`DEVTOOLS_PACKAGE`. After changing that pin, run
+`bun scripts/refresh-devtools-fixture.ts`; a unit test fails until you do.
 
 The real-browser cases share Bunx's installation cache and run serially. Adapter
 and tool-call concurrency is exercised within each case.
@@ -74,8 +76,6 @@ npm pack --dry-run
   or socket.
 - Compact OpenCode tools disclose one current action schema at a time without
   duplicating upstream definitions.
-- Per-action OpenCode permission or tool rules force direct mode rather than
-  silently broadening access through the compact dispatcher.
 - Tool discovery and compact help must not activate the browser runtime.
 - The broker exits only after every adapter disconnects and the reconnect grace
   expires.
