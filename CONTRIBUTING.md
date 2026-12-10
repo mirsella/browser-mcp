@@ -31,8 +31,8 @@ cargo test --release --test e2e -- --ignored --nocapture --test-threads=1
 ```
 
 These tests launch `chromium` unless `OPENCODE_BROWSER_EXECUTABLE` names another
-browser; CI pins Chrome for Testing. Don't point them at Helium: it reloads a
-fresh profile's second tab during first-run setup, which aborts test navigations.
+browser; CI pins Chrome for Testing. Set it to `/usr/bin/helium-browser` to cover
+Helium's first-run warm-up, which adds about six seconds to each test.
 
 For a headless Linux terminal, wrap the real-browser command in `xvfb-run -a`
 to exercise headed handoffs and window placement. The compact workflow case

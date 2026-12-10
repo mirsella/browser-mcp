@@ -179,9 +179,8 @@ fn runtime_command(runtime: &Path, profile: &Path, port: u16, layout: &str) -> C
     )
 }
 
-/// Real-browser tests pin stock Chromium unless told otherwise. Automatic
-/// detection prefers Helium, which reloads a fresh profile's second tab once
-/// during first-run setup and aborts whatever the test was loading there.
+/// Real-browser tests use stock Chromium unless told otherwise, matching CI
+/// instead of whatever browser automatic detection would find locally.
 fn test_browser() -> std::ffi::OsString {
     std::env::var_os("OPENCODE_BROWSER_EXECUTABLE").unwrap_or_else(|| "chromium".into())
 }
@@ -889,9 +888,11 @@ async fn recovers_from_browser_worker_and_broker_process_deaths() {
     let log_directory = root.join("state/browser-mcp");
     let broker_log =
         std::fs::read_to_string(log_directory.join(format!("broker-{log_id:016x}.log"))).unwrap();
+    // The last writer belongs to the live browser; a first-run warm-up launch
+    // logs an earlier one.
     let writer_pid: u32 = broker_log
         .lines()
-        .find(|line| line.contains("browser stderr writer ready"))
+        .rfind(|line| line.contains("browser stderr writer ready"))
         .unwrap()
         .split("pid=")
         .nth(1)
@@ -1878,7 +1879,11 @@ async fn interrupted_worker_is_replaced_without_replaying_the_action() {
         .unwrap()
         .port();
     let mut command = adapter_command(&root, false, &profile, port, "shared-window");
-    command.env("OPENCODE_BROWSER_OPERATION_SECONDS", "5");
+    // Short enough to keep the hung call quick, long enough for the first call
+    // to include Helium's one-time profile warm-up. The broker rejects clients
+    // whose deadline differs, so every command here shares it.
+    const OPERATION_SECONDS: &str = "10";
+    command.env("OPENCODE_BROWSER_OPERATION_SECONDS", OPERATION_SECONDS);
     command.env("XDG_STATE_HOME", root.join("state"));
     command.env("OPENCODE_BROWSER_DOWNSTREAM_COMMAND", &launcher);
     let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
@@ -1967,7 +1972,7 @@ async fn interrupted_worker_is_replaced_without_replaying_the_action() {
     assert!(result.is_error.unwrap_or(false));
     assert!(text(&result).contains("deadline"), "{}", text(&result));
     let status = runtime_command(&root, &profile, port, "shared-window")
-        .env("OPENCODE_BROWSER_OPERATION_SECONDS", "5")
+        .env("OPENCODE_BROWSER_OPERATION_SECONDS", OPERATION_SECONDS)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("OPENCODE_BROWSER_DOWNSTREAM_COMMAND", &launcher)
         .arg("release-session")
@@ -2796,8 +2801,9 @@ server.serve_forever()
     .unwrap();
     std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
     // The certificate bypass belongs only to this self-signed local fixture.
-    let browser = root.join("browser");
+    // Keep the real executable's name so browser-specific handling still applies.
     let chromium = test_browser().into_string().expect("UTF-8 browser path");
+    let browser = root.join(Path::new(&chromium).file_name().expect("browser file name"));
     std::fs::write(
         &browser,
         format!(

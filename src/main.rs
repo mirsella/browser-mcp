@@ -41,6 +41,8 @@ const INTERNAL_URL: &str = "about:blank";
 const DEVTOOLS_PACKAGE: &str = "chrome-devtools-mcp@1.14.0";
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Measured: 1 s still disrupts the first tabs, 2 s did not, 4 s and up never did.
+const FIRST_RUN_SETTLE: Duration = Duration::from_secs(5);
 /// How long the worker may keep omitting an exact CDP-created tab from
 /// completed listings. A slow listing never expires this deadline on its own:
 /// one busy unrelated tab can stall every listing, which stays bounded by the
@@ -126,13 +128,30 @@ fn config_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config"))
 }
 
-fn browser_profile(config_home: &Path, executable: &Path) -> PathBuf {
-    let name = executable
+fn executable_name(executable: &Path) -> &str {
+    executable
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    match name {
-        "helium" | "helium-browser" | "helium-wrapper" => config_home.join("net.imput.helium"),
+        .unwrap_or_default()
+}
+
+fn is_helium(executable: &Path) -> bool {
+    matches!(
+        executable_name(executable),
+        "helium" | "helium-browser" | "helium-wrapper"
+    )
+}
+
+/// Chromium writes `Local State` on a profile's first launch.
+fn needs_first_run_warm_up(executable: &Path, profile: &Path) -> bool {
+    is_helium(executable) && !profile.join("Local State").exists()
+}
+
+fn browser_profile(config_home: &Path, executable: &Path) -> PathBuf {
+    if is_helium(executable) {
+        return config_home.join("net.imput.helium");
+    }
+    match executable_name(executable) {
         "chrome-for-testing" | "google-chrome" | "google-chrome-stable" => {
             config_home.join("opencode-browser-mcp/google-chrome")
         }
@@ -562,36 +581,15 @@ impl BrowserSupervisor {
             return Ok(identity);
         }
         if state.process.is_none() {
-            let mut command = Command::new(&self.config.browser_executable);
-            command
-                .arg(format!("--user-data-dir={}", self.config.profile.display()))
-                .arg(format!(
-                    "--remote-debugging-address={}",
-                    self.config.cdp_host
-                ))
-                .arg(format!("--remote-debugging-port={}", self.config.cdp_port))
-                .arg("--no-startup-window")
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--disable-popup-blocking")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(logging::browser_stderr(&self.config.profile).await?)
-                .kill_on_drop(true);
-            if self.config.headless {
-                command.arg("--headless=new");
-            } else {
-                for (key, value) in &self.config.graphical_environment {
-                    command.env(key, value);
-                }
-            }
-            if self.config.disable_crash_reporter {
-                command
-                    .arg("--disable-breakpad")
-                    .arg("--disable-crash-reporter");
+            if needs_first_run_warm_up(&self.config.browser_executable, &self.config.profile)
+                && let Err(error) = self.warm_up_profile(&mut state).await
+            {
+                // Launching anyway only risks the one-time disruption the
+                // warm-up exists to avoid; refusing to start would be worse.
+                warn!(%error, "first-run warm-up failed; starting the browser anyway");
             }
             info!(executable = %self.config.browser_executable.display(), profile = %self.config.profile.display(), headless = self.config.headless, "starting browser");
-            state.process = Some(command.spawn().context("failed to start browser")?);
+            state.process = Some(self.spawn_browser().await?);
         }
         match self.wait_until_ready(&mut state).await {
             Ok(identity) => {
@@ -606,6 +604,55 @@ impl BrowserSupervisor {
                 Err(error)
             }
         }
+    }
+
+    async fn spawn_browser(&self) -> Result<Child> {
+        let mut command = Command::new(&self.config.browser_executable);
+        command
+            .arg(format!("--user-data-dir={}", self.config.profile.display()))
+            .arg(format!(
+                "--remote-debugging-address={}",
+                self.config.cdp_host
+            ))
+            .arg(format!("--remote-debugging-port={}", self.config.cdp_port))
+            .arg("--no-startup-window")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-popup-blocking")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(logging::browser_stderr(&self.config.profile).await?)
+            .kill_on_drop(true);
+        if self.config.headless {
+            command.arg("--headless=new");
+        } else {
+            for (key, value) in &self.config.graphical_environment {
+                command.env(key, value);
+            }
+        }
+        if self.config.disable_crash_reporter {
+            command
+                .arg("--disable-breakpad")
+                .arg("--disable-crash-reporter");
+        }
+        command.spawn().context("failed to start browser")
+    }
+
+    /// Helium's bundled uBlock Origin builds its filter lists during a new
+    /// profile's first launch, and tabs opened meanwhile can be reloaded
+    /// (aborting their navigation) or crash the browser. One throwaway launch
+    /// lets that setup finish before any agent tab exists.
+    async fn warm_up_profile(&self, state: &mut SupervisorState) -> Result<()> {
+        info!(profile = %self.config.profile.display(), settle_seconds = FIRST_RUN_SETTLE.as_secs(), "warming up a new Helium profile before first use");
+        state.process = Some(self.spawn_browser().await?);
+        let ready = self.wait_until_ready(state).await;
+        if ready.is_ok() {
+            sleep(FIRST_RUN_SETTLE).await;
+        }
+        if let Some(mut child) = state.process.take() {
+            stop_gracefully(&mut child).await;
+        }
+        ready.map(drop)
     }
 
     async fn existing_trusted_endpoint(
@@ -778,6 +825,19 @@ async fn graphical_environment(
         );
     }
     Ok(environment)
+}
+
+/// SIGTERM lets Chromium flush its profile; fall back to SIGKILL if it hangs.
+async fn stop_gracefully(child: &mut Child) {
+    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // SAFETY: kill only signals the child we spawned and still own.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        if timeout(WORKER_STOP_TIMEOUT, child.wait()).await.is_ok() {
+            return;
+        }
+        warn!("browser ignored SIGTERM; killing it");
+    }
+    terminate_child(child).await;
 }
 
 async fn terminate_child(child: &mut Child) {
@@ -2548,6 +2608,23 @@ mod tests {
             browser_profile(Path::new("/config"), Path::new("/usr/bin/helium-browser")),
             PathBuf::from("/config/net.imput.helium")
         );
+    }
+    #[test]
+    fn only_new_helium_profiles_are_warmed_up() {
+        let profile = std::env::temp_dir().join(format!(
+            "opencode-browser-mcp-warm-up-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&profile).unwrap();
+        let helium = Path::new("/usr/bin/helium-browser");
+        assert!(needs_first_run_warm_up(helium, &profile));
+        assert!(!needs_first_run_warm_up(
+            Path::new("/usr/bin/chromium"),
+            &profile
+        ));
+        std::fs::write(profile.join("Local State"), "{}").unwrap();
+        assert!(!needs_first_run_warm_up(helium, &profile));
+        std::fs::remove_dir_all(profile).unwrap();
     }
     #[test]
     fn user_manager_environment_is_allowlisted() {
