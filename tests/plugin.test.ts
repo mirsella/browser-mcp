@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import plugin from "../plugin/browser-routing";
-async function setup(options = {}, permissions: object[] = [], existing?: any, catalog?: Promise<any>, mcpList?: () => Promise<any>) {
+async function setup(options = {}, existing?: any, mcpList?: () => Promise<any>) {
   const hooks: Record<string, Function> = {};
   let registration = existing;
   let reloads = 0;
@@ -9,37 +9,37 @@ async function setup(options = {}, permissions: object[] = [], existing?: any, c
   const connected = async () => ({data:[{name:"browser",status:{status:"connected"}}]});
   const editor = { get: () => existing, set: (_name: string, value: unknown) => { registration = value; } };
   const cleanup = await plugin.setup({ options,
-    agent: { list: async () => catalog ? await catalog : ({data:[{permissions}]}) },
     mcp: { transform: async (fn: Function) => { transform = fn; fn(editor); }, reload: async () => { reloads++; transform(editor); }, list: mcpList ?? connected },
     skill: { transform: async (fn: Function) => fn({add: (skill: unknown) => skills.push(skill)}) },
-    tool: { hook: async (name: string, fn: Function) => { hooks[name] = fn; } },
     session: { hook: async (name: string, fn: Function) => { hooks[name] = fn; } },
     event: { subscribe: async function* () {} },
   } as any);
-  if (!catalog) await hooks.prompt?.();
+  await hooks.prompt?.();
   return { hooks, registration, skills, cleanup, get reloads() { return reloads; } };
 }
 test("registers native MCP, skill and session routing", async () => {
   const h = await setup();
   try {
     expect(h.registration.type).toBe("local");
-    expect(h.registration.codemode).toBe(false);
+    expect(h.registration.codemode).toBe(true);
+    expect(h.registration.command.at(-1)).toBe("--direct-tools");
     expect(h.registration.timeout.execution).toBe(600000);
     expect(h.skills.length).toBeGreaterThan(0);
-    const call = {tool:"browser_dispatch",sessionID:"ses_one",input:{name:"click",args:{uid:"1"}}};
-    await h.hooks["execute.before"](call);
-    expect(call.input).toEqual({name:"click",args:{uid:"1"},__opencode_session_id:"ses_one"});
+    // Session identity travels in MCP _meta; arguments must not be rewritten.
+    expect(h.hooks["execute.before"]).toBeUndefined();
   } finally { await h.cleanup?.(); }
 });
-test("preserves individual tool permissions with direct tools", async () => {
-  const h = await setup({}, [{action:"browser_click",resource:"*",effect:"deny"}]);
-  try { expect(h.registration.command.at(-1)).toBe("--direct-tools"); }
-  finally { await h.cleanup?.(); }
+test("opting out of Code Mode keeps compact native tools", async () => {
+  const h = await setup({codemode:false});
+  try {
+    expect(h.registration.codemode).toBe(false);
+    expect(h.registration.command.length).toBe(1);
+  } finally { await h.cleanup?.(); }
 });
-test("new per-action permissions also require direct tools", async () => {
-  for (const action of ["browser_handoff", "browser_batch", "browser_fill_secret", "browser_screencast_start"]) {
-    const h = await setup({}, [{action,resource:"*",effect:"deny"}]);
-    try { expect(h.registration.command.at(-1)).toBe("--direct-tools"); }
+test("compactTools overrides the Code Mode default either way", async () => {
+  for (const [options, compact] of [[{compactTools:true}, true], [{codemode:false, compactTools:false}, false]] as const) {
+    const h = await setup(options);
+    try { expect(h.registration.command.length === 1).toBe(compact); }
     finally { await h.cleanup?.(); }
   }
 });
@@ -50,20 +50,14 @@ test("disabled adapters do not register skills", async () => {
 });
 test("invalid options and conflicting registration fail explicitly", async () => {
   await expect(setup({compactTools:"yes"})).rejects.toThrow("boolean");
-  await expect(setup({}, [], {type:"remote",url:"https://example.test"})).rejects.toThrow("incompatible");
-});
-
-test("setup does not block on the agent catalog it helps initialize", async () => {
-  const {promise, resolve} = Promise.withResolvers<any>();
-  const h = await setup({}, [], undefined, promise);
-  try { resolve({data:[{permissions:[]}]}); await h.hooks.prompt(); expect(h.registration.disabled).toBe(false); }
-  finally { resolve({data:[]}); await h.cleanup?.(); }
+  await expect(setup({codemode:"yes"})).rejects.toThrow("boolean");
+  await expect(setup({}, {type:"remote",url:"https://example.test"})).rejects.toThrow("incompatible");
 });
 
 test("recovery stays quiet until the browser server has been seen", async () => {
   let listing: any[] = [];
   const errors = spyOn(console, "error").mockImplementation(() => {});
-  const h = await setup({}, [], undefined, undefined, async () => ({data: listing}));
+  const h = await setup({}, undefined, async () => ({data: listing}));
   try {
     // Never listed: recovery runs on every prompt but logs nothing.
     await h.hooks.prompt();
@@ -88,7 +82,7 @@ test("prompts and disposal finish while adapter recovery is stalled", async () =
   );
   let h: Awaited<ReturnType<typeof setup>> | undefined;
   try {
-    h = await setup({}, [], undefined, undefined, () => promise);
+    h = await setup({}, undefined, () => promise);
     const started = Date.now();
     await h.hooks.prompt();
     expect(Date.now() - started).toBeLessThan(5_000);

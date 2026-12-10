@@ -8,28 +8,16 @@ import { parse } from "yaml";
 const execute = promisify(execFile);
 const binary = fileURLToPath(new URL("../vendor/browser-mcp", import.meta.url));
 const skills = fileURLToPath(new URL("../skills/", import.meta.url));
-const directTools = `click close_page drag emulate evaluate_script fill fill_form get_console_message
-get_network_request handle_dialog hover lighthouse_audit list_console_messages list_network_requests
-list_pages navigate_page new_page performance_analyze_insight performance_start_trace performance_stop_trace
-press_key resize_page take_heapsnapshot take_screenshot take_snapshot type_text upload_file wait_for
-status select_page handoff batch fill_secret screencast_start screencast_stop`
-  .split(/\s+/).map(name => `browser_${name}`);
-
-function partialPolicy(agents: Array<{ permissions: readonly { action: string }[] }>) {
-  return agents.some(agent => agent.permissions.some(({ action }) => {
-    const regex = new RegExp(`^${action.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
-    return directTools.some(tool => regex.test(tool))
-      && !(regex.test("browser_dispatch") && directTools.every(tool => regex.test(tool)));
-  }));
-}
-
 export default Plugin.define({
   id: "@mirsella/browser-mcp",
   async setup(ctx) {
-    const { enabled = true, compactTools = true } = ctx.options;
+    // Code Mode already discloses tool schemas on demand, so compact dispatch
+    // only pays off when the tools sit on the native tool list.
+    const { enabled = true, codemode = true } = ctx.options;
+    const { compactTools = !codemode } = ctx.options;
     if (typeof enabled !== "boolean") throw new Error("enabled must be a boolean");
+    if (typeof codemode !== "boolean") throw new Error("codemode must be a boolean");
     if (typeof compactTools !== "boolean") throw new Error("compactTools must be a boolean");
-    let compact = compactTools;
     let reconnectGeneration = 0;
     let active = enabled;
     await ctx.mcp.transform(editor => {
@@ -40,8 +28,8 @@ export default Plugin.define({
       active = !(existing?.disabled ?? !enabled);
       editor.set("browser", {
         ...existing,
-        type: "local", command: compact ? [binary] : [binary, "--direct-tools"],
-        disabled: !active, codemode: false,
+        type: "local", command: compactTools ? [binary] : [binary, "--direct-tools"],
+        disabled: !active, codemode,
         environment: { ...existing?.environment, BROWSER_MCP_RECONNECT_GENERATION: String(reconnectGeneration) },
         timeout: { startup: 30_000, catalog: 30_000, execution: 600_000, ...existing?.timeout },
       });
@@ -60,12 +48,9 @@ export default Plugin.define({
       }));
       await ctx.skill.transform(editor => { for (const skill of registered) editor.add(skill); });
     }
-    await ctx.tool.hook("execute.before", input => {
-      if (!input.tool.startsWith("browser_")) return;
-      if (!input.sessionID) throw new Error("Browser tool call has no OpenCode session ID");
-      if (!input.input || typeof input.input !== "object" || Array.isArray(input.input)) throw new Error("Browser tool call has invalid arguments");
-      input.input = { ...input.input, __opencode_session_id: input.sessionID };
-    });
+    // OpenCode sends the session in MCP `_meta["ai.opencode/sessionID"]` for
+    // direct and Code Mode calls alike, so arguments stay untouched: Code Mode
+    // validates injected fields against strict schemas and rejects them.
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let recovering: Promise<void> | undefined;
@@ -115,23 +100,11 @@ export default Plugin.define({
         if (deadline) clearTimeout(deadline);
       }
     };
-    // Catalog reads wait for plugin bootstrap. Do not await them inside setup.
-    const checkPolicy = async () => {
-      if (!compactTools || controller.signal.aborted) return;
-      const next = !partialPolicy((await ctx.agent.list()).data);
-      if (controller.signal.aborted || next === compact) return;
-      compact = next;
-      if (!compact) console.warn("Browser MCP uses direct tools to preserve per-action permissions");
-      await ctx.mcp.reload();
-    };
-    const policyReady = Promise.resolve().then(checkPolicy);
-    void policyReady.catch(error => console.error("Browser MCP permission initialization failed", error));
-    await ctx.session.hook("prompt", async () => { await policyReady; await checkPolicy(); await recoverSoon(); });
+    await ctx.session.hook("prompt", recoverSoon);
     const events = async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         if (controller.signal.aborted) break;
-        if (event.type === "agent.updated") void checkPolicy().catch(error => console.error("Browser MCP permission update failed", error));
-        if ((event.type === "mcp.status.changed") && event.data.server === "browser") void recover();
+        if (event.type === "mcp.status.changed" && event.data.server === "browser") void recover();
         if (event.type !== "session.deleted") continue;
         try { await execute(binary, ["release-session", event.data.sessionID], { signal: controller.signal }); }
         catch (error) { if (!controller.signal.aborted) console.error(`Failed to release browser session ${event.data.sessionID}`, error); }
