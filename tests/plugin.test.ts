@@ -25,8 +25,10 @@ test("registers native MCP, skill and session routing", async () => {
     expect(h.registration.command.at(-1)).toBe("--direct-tools");
     expect(h.registration.timeout.execution).toBe(600000);
     expect(h.skills.length).toBeGreaterThan(0);
-    // Session identity travels in MCP _meta; arguments must not be rewritten.
-    expect(h.hooks["execute.before"]).toBeUndefined();
+    // Session identity travels in MCP _meta; strict schemas reject extra arguments.
+    const output = { args: { page: "p1" } };
+    await h.hooks["execute.before"]?.({ tool: "browser_list_pages", sessionID: "s1" }, output);
+    expect(output.args).toEqual({ page: "p1" });
   } finally { await h.cleanup?.(); }
 });
 test("opting out of Code Mode keeps compact native tools", async () => {

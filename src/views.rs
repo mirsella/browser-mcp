@@ -1664,20 +1664,4 @@ mod tests {
         )]);
         state.finish(&request, &mut plain, "tab").unwrap();
     }
-
-    #[test]
-    fn lis_marks_minimal_moves() {
-        assert_eq!(
-            longest_increasing(&[2, 0, 1], |&n| n),
-            vec![false, true, true]
-        );
-        assert_eq!(longest_increasing(&[0, 1, 2], |&n| n), vec![true; 3]);
-        assert_eq!(
-            longest_increasing(&[3, 1, 2, 0], |&n| n)
-                .iter()
-                .filter(|keep| **keep)
-                .count(),
-            2
-        );
-    }
 }

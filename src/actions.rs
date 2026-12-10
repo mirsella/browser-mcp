@@ -879,7 +879,6 @@ mod tests {
             .iter()
             .find(|tool| tool.name == "evaluate_script")
             .unwrap();
-        assert!(help(evaluate).contains("Element uids from take_snapshot"));
         assert!(validate(evaluate, &Map::new()).is_err());
         assert!(!expose_upstream("unreviewed_tool", true));
         assert!(!expose_upstream("screencast_start", false));

@@ -179,6 +179,13 @@ fn runtime_command(runtime: &Path, profile: &Path, port: u16, layout: &str) -> C
     )
 }
 
+/// Real-browser tests pin stock Chromium unless told otherwise. Automatic
+/// detection prefers Helium, which reloads a fresh profile's second tab once
+/// during first-run setup and aborts whatever the test was loading there.
+fn test_browser() -> std::ffi::OsString {
+    std::env::var_os("OPENCODE_BROWSER_EXECUTABLE").unwrap_or_else(|| "chromium".into())
+}
+
 fn runtime_command_for(
     executable: &Path,
     runtime: &Path,
@@ -192,6 +199,7 @@ fn runtime_command_for(
         // Keep diagnostics out of the developer's real state directory; tests
         // that inspect logs override this with their own path.
         .env("XDG_STATE_HOME", runtime.join("state"))
+        .env("OPENCODE_BROWSER_EXECUTABLE", test_browser())
         .env("OPENCODE_BROWSER_PROFILE", profile)
         .env("OPENCODE_BROWSER_CDP_PORT", port.to_string())
         .env("OPENCODE_BROWSER_DISABLE_CRASH_REPORTER", "true")
@@ -509,12 +517,17 @@ async fn browser_json(port: u16, path: &str) -> Value {
     serde_json::from_slice(&body).expect("parse browser JSON")
 }
 
+/// Page targets only: Chromium also lists transient `browser_ui` targets such
+/// as the omnibox popup, which come and go on their own.
 async fn browser_tabs(port: u16) -> Vec<Value> {
     browser_json(port, "list")
         .await
         .as_array()
         .expect("browser target list")
-        .clone()
+        .iter()
+        .filter(|target| target["type"] == "page")
+        .cloned()
+        .collect()
 }
 
 type CdpSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -1675,9 +1688,7 @@ async fn existing_non_debug_browser_reports_profile_conflict_without_stopping_it
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let profile = root.join("profile");
-    let mut command = Command::new(
-        std::env::var_os("OPENCODE_BROWSER_EXECUTABLE").unwrap_or_else(|| "chromium".into()),
-    );
+    let mut command = Command::new(test_browser());
     command
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
@@ -2786,8 +2797,7 @@ server.serve_forever()
     std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
     // The certificate bypass belongs only to this self-signed local fixture.
     let browser = root.join("browser");
-    let chromium =
-        std::env::var("OPENCODE_BROWSER_EXECUTABLE").unwrap_or_else(|_| "chromium".into());
+    let chromium = test_browser().into_string().expect("UTF-8 browser path");
     std::fs::write(
         &browser,
         format!(
