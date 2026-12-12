@@ -582,7 +582,7 @@ impl BrowserSupervisor {
         }
         if state.process.is_none() {
             if needs_first_run_warm_up(&self.config.browser_executable, &self.config.profile)
-                && let Err(error) = self.warm_up_profile(&mut state).await
+                && let Err(error) = self.warm_up_profile().await
             {
                 // Launching anyway only risks the one-time disruption the
                 // warm-up exists to avoid; refusing to start would be worse.
@@ -591,7 +591,7 @@ impl BrowserSupervisor {
             info!(executable = %self.config.browser_executable.display(), profile = %self.config.profile.display(), headless = self.config.headless, "starting browser");
             state.process = Some(self.spawn_browser().await?);
         }
-        match self.wait_until_ready(&mut state).await {
+        match self.wait_until_ready(&mut state.process).await {
             Ok(identity) => {
                 state.trusted_generation = Some(identity.clone());
                 Ok(identity)
@@ -641,15 +641,17 @@ impl BrowserSupervisor {
     /// Helium's bundled uBlock Origin builds its filter lists during a new
     /// profile's first launch, and tabs opened meanwhile can be reloaded
     /// (aborting their navigation) or crash the browser. One throwaway launch
-    /// lets that setup finish before any agent tab exists.
-    async fn warm_up_profile(&self, state: &mut SupervisorState) -> Result<()> {
+    /// lets that setup finish before any agent tab exists. The throwaway stays
+    /// out of the supervisor state, so a cancelled warm-up kills it on drop
+    /// instead of leaving it to be adopted as the real browser.
+    async fn warm_up_profile(&self) -> Result<()> {
         info!(profile = %self.config.profile.display(), settle_seconds = FIRST_RUN_SETTLE.as_secs(), "warming up a new Helium profile before first use");
-        state.process = Some(self.spawn_browser().await?);
-        let ready = self.wait_until_ready(state).await;
+        let mut process = Some(self.spawn_browser().await?);
+        let ready = self.wait_until_ready(&mut process).await;
         if ready.is_ok() {
             sleep(FIRST_RUN_SETTLE).await;
         }
-        if let Some(mut child) = state.process.take() {
+        if let Some(mut child) = process {
             stop_gracefully(&mut child).await;
         }
         ready.map(drop)
@@ -700,17 +702,19 @@ impl BrowserSupervisor {
         anyhow!("{reason}; inspect the browser stderr log in the diagnostics directory")
     }
 
-    async fn wait_until_ready(&self, state: &mut SupervisorState) -> Result<String> {
+    /// Polls the CDP endpoint until it answers, clearing `process` if the
+    /// browser exits first.
+    async fn wait_until_ready(&self, process: &mut Option<Child>) -> Result<String> {
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(self.config.startup_seconds))
             .ok_or_else(|| anyhow!("browser startup timeout is too large"))?;
         while Instant::now() < deadline {
-            if let Some(child) = state.process.as_mut()
+            if let Some(child) = process.as_mut()
                 && let Some(status) = child
                     .try_wait()
                     .context("failed to inspect starting browser")?
             {
-                state.process = None;
+                *process = None;
                 return Err(self.startup_error(
                     &format!("browser exited before its CDP endpoint became ready ({status})"),
                     None,
@@ -727,7 +731,7 @@ impl BrowserSupervisor {
                 "browser CDP endpoint {} did not become ready",
                 self.config.browser_url()
             ),
-            state.process.as_ref().and_then(Child::id),
+            process.as_ref().and_then(Child::id),
         ))
     }
 
@@ -3063,7 +3067,7 @@ server.serve_forever()
         state.process = Some(Command::new("/bin/false").spawn().unwrap());
         let error = timeout(
             Duration::from_secs(2),
-            supervisor.wait_until_ready(&mut state),
+            supervisor.wait_until_ready(&mut state.process),
         )
         .await
         .expect("browser startup waited despite an exited child")
@@ -3105,7 +3109,7 @@ server.serve_forever()
         state.process = Some(Command::new("/bin/true").spawn().unwrap());
         let error = timeout(
             Duration::from_secs(2),
-            supervisor.wait_until_ready(&mut state),
+            supervisor.wait_until_ready(&mut state.process),
         )
         .await
         .expect("successful browser handoff was not reported promptly")
@@ -3140,7 +3144,7 @@ server.serve_forever()
         let supervisor = BrowserSupervisor::new(Arc::new(config), None).unwrap();
         let mut state = supervisor.state.lock().await;
         let error = supervisor
-            .wait_until_ready(&mut state)
+            .wait_until_ready(&mut state.process)
             .await
             .unwrap_err()
             .to_string();
