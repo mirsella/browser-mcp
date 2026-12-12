@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "browser-mcp"
-version = "2.1.11"
+version = "2.1.12"
 dependencies = [
  "anyhow",
  "clap",

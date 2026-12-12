@@ -1,6 +1,6 @@
 {
   "name": "@mirsella/browser-mcp",
-  "version": "2.1.11",
+  "version": "2.1.12",
   "description": "Session-isolated browser automation over MCP and Chrome DevTools Protocol",
   "type": "module",
   "exports": {
