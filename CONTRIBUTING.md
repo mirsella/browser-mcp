@@ -115,10 +115,11 @@ cases. Generate temporary project configuration with `config --root=<root>
 --ours-current=<binary> --ours-guidance=<binary>`. Servers default to native
 compact tools; add `--codemode=true` to expose them through OpenCode Code Mode
 and `--direct-tools=true` for one tool per action, which together match the
-plugin's default. Labels must not collide with these flags. Merge the
-configuration without overwriting existing settings. Each run gets its own profile and an
-allocated CDP port. Restore the configuration and collect the fixture process
-when finished.
+plugin's default. Labels must not collide with these flags. Hosts other than
+OpenCode do not send a session identity, so run the `mcp` adapter there with
+`--session=<run>`. Merge the configuration without overwriting existing
+settings. Each run gets its own profile and an allocated CDP port. Restore the
+configuration and collect the fixture process when finished.
 
 For browser-use 1.0.0, install `browser-use==1.0.0` in a task-local Python
 virtual environment. Keep the interpreter's virtual-environment path; do not
@@ -165,6 +166,10 @@ counts are not tokens or billing. Include task/skill inputs and provider
 token/cache/reasoning usage when available; do not infer total context or cost
 from response bytes. Two paired cases are a smoke test, not a statistical
 reliability estimate.
+
+Record results in `docs/evals/`. The [December 2026 comparison of tool
+modes](https://github.com/mirsella/browser-mcp/blob/main/docs/evals/2026-12-31-tool-modes.md)
+covers OpenCode, Claude Code and Codex.
 
 ## Releases
 

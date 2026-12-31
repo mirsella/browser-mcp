@@ -112,6 +112,8 @@ if (mode === "site") {
     if (message.id !== undefined) {
       const params = message.params ?? {};
       const args = params.arguments ?? {};
+      // Other hosts identify the session through a hook, which trials do not install.
+      if (options.session) params._meta = { "ai.opencode/sessionID": options.session, ...params._meta };
       const session = params._meta?.["ai.opencode/sessionID"] ?? args.__opencode_session_id;
       if (message.method === "tools/call" && backend === "ours") {
         if (typeof session !== "string" || !session) throw new Error("Trusted host session identity is missing");
