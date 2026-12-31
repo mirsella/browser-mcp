@@ -46,6 +46,10 @@ The first adapter starts the packaged native broker automatically.
 Concurrent Codex and OpenCode instances converge on the same private socket and browser
 profile. The broker remains available while at least one adapter is connected,
 then closes the browser and exits shortly after the final adapter disconnects.
+An adapter from a newer version replaces the broker and keeps the browser open.
+Other adapters rejoin on their own. The new broker waits at least 30 minutes
+before closing the browser, since adapters up to 2.1.13 rejoin only on their
+next request.
 
 The CDP port defaults to `9222`. If that port is occupied, the broker logs the
 collision and selects a free loopback port without adopting or stopping the

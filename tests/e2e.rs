@@ -332,6 +332,30 @@ async fn connected_adapters_recover_from_killed_and_segfaulted_brokers() {
         client(&root, false, &profile, port, "shared-window"),
         client(&root, false, &profile, port, "shared-window"),
     );
+    // One read-only request may race the adapter noticing that its
+    // socket closed. The following request must use a new broker.
+    async fn check(client: &Client) {
+        let list = || {
+            client.send_request(rmcp::model::ClientRequest::ListToolsRequest(
+                Default::default(),
+            ))
+        };
+        let result = match list().await {
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("Browser broker request interrupted") =>
+            {
+                list().await
+            }
+            result => result,
+        };
+        let rmcp::model::ServerResult::ListToolsResult(result) = result.expect("adapter recovered")
+        else {
+            panic!("unexpected broker response");
+        };
+        assert_eq!(result.tools.len(), 2);
+    }
     for signal in [libc::SIGKILL, libc::SIGSEGV] {
         let old_pid = broker_pid(&socket).await;
         kill_process(old_pid, signal);
@@ -345,36 +369,19 @@ async fn connected_adapters_recover_from_killed_and_segfaulted_brokers() {
             );
         }
         wait_for_profile_lease(&profile).await;
-        // One read-only request may race the adapter noticing that its
-        // socket closed. The following request must use a new broker.
-        async fn check(client: &Client) {
-            let list = || {
-                client.send_request(rmcp::model::ClientRequest::ListToolsRequest(
-                    Default::default(),
-                ))
-            };
-            let result = match list().await {
-                Err(error)
-                    if error
-                        .to_string()
-                        .contains("Browser broker request interrupted") =>
-                {
-                    list().await
-                }
-                result => result,
-            };
-            let rmcp::model::ServerResult::ListToolsResult(result) =
-                result.expect("adapter recovered")
-            else {
-                panic!("unexpected broker response");
-            };
-            assert_eq!(result.tools.len(), 2);
-        }
         tokio::join!(check(&a), check(&b));
         assert_ne!(broker_pid(&socket).await, old_pid);
     }
-    a.cancel().await.unwrap();
+    // An adapter without requests rejoins too, so the replacement broker
+    // outlives the adapter that started it.
+    kill_process(broker_pid(&socket).await, libc::SIGKILL);
+    wait_for_profile_lease(&profile).await;
+    check(&b).await;
+    let replacement = broker_pid(&socket).await;
     b.cancel().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(broker_pid(&socket).await, replacement);
+    a.cancel().await.unwrap();
     wait_for_broker_exit(&socket, &profile).await;
     std::fs::remove_dir_all(root).unwrap();
 }

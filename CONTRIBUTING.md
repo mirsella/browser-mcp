@@ -83,6 +83,9 @@ npm pack --dry-run
 - Tool discovery and compact help must not activate the browser runtime.
 - The broker exits only after every adapter disconnects and the reconnect grace
   expires.
+- An adapter that loses its broker rejoins the replacement without waiting for a
+  request. If none is running, it waits for a starting adapter or a request to
+  start one.
 - Broker shutdown must reject new calls and give active calls up to five seconds
   to finish before closing workers and the browser.
 - Window layout is best-effort presentation. Stable target ownership remains

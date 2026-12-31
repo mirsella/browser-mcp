@@ -198,7 +198,11 @@ enum ProcessMode {
     /// Inspect configuration and local runtime state without starting services.
     Doctor,
     #[command(hide = true)]
-    ManagedBroker,
+    ManagedBroker {
+        /// Replaces a running broker, so idle adapters may still have pages.
+        #[arg(long)]
+        upgrade: bool,
+    },
     #[command(hide = true)]
     BrowserStderr { path: PathBuf },
     /// Release the tabs owned by an agent session.
@@ -2552,7 +2556,7 @@ mod tests {
 
     fn broker_config(arguments: &[&str]) -> Config {
         let cli = parsed_cli(arguments);
-        let Some(ProcessMode::ManagedBroker) = cli.command else {
+        let Some(ProcessMode::ManagedBroker { .. }) = cli.command else {
             panic!("expected broker configuration");
         };
         cli.config

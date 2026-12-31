@@ -35,7 +35,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::{Mutex, Notify, watch},
     task::JoinSet,
-    time::{Instant, interval, sleep, timeout},
+    time::{Instant, interval, sleep, sleep_until, timeout},
 };
 use tracing::{Instrument, info, warn};
 use xxhash_rust::xxh3::xxh3_64;
@@ -45,6 +45,12 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const BROKER_START_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MANAGED_IDLE_GRACE: Duration = Duration::from_secs(2);
+/// How long a broker started by an upgrade keeps the browser without adapters.
+/// Adapters up to 2.1.13 rejoin only on their next request. Matches the default
+/// idle cleanup of session pages.
+const UPGRADE_GRACE: Duration = Duration::from_secs(30 * 60);
+const REJOIN_INTERVAL: Duration = Duration::from_secs(1);
+const REJOIN_BACKOFF: Duration = Duration::from_secs(60);
 const RELEASE_CONTROL_TIMEOUT: Duration = Duration::from_secs(3900);
 const HANDSHAKE_MAGIC: &[u8] = b"opencode-browser-mcp\0v5\n";
 const MANAGED_CONFIG_ENV: &str = "OPENCODE_BROWSER_INTERNAL_CONFIG";
@@ -128,7 +134,7 @@ pub(super) async fn run(cli: Cli) -> Result<()> {
         Some(ProcessMode::BrowserStderr { .. }) => {
             bail!("browser stderr writer must run outside the broker runtime")
         }
-        Some(ProcessMode::ManagedBroker) => {
+        Some(ProcessMode::ManagedBroker { upgrade }) => {
             let encoded = std::env::var(MANAGED_CONFIG_ENV)
                 .context("managed browser broker configuration is missing")?;
             let mut config: Config = serde_json::from_str(&encoded)
@@ -141,7 +147,7 @@ pub(super) async fn run(cli: Cli) -> Result<()> {
             validate_config(&config)?;
             let paths = RuntimePaths::new(&config)?;
             paths.prepare_parent()?;
-            run_managed_broker(Arc::new(config), paths).await
+            run_managed_broker(Arc::new(config), paths, upgrade).await
         }
         Some(ProcessMode::ReleaseSession { session_id }) => {
             config.resolve(profile_override).await?;
@@ -330,16 +336,18 @@ async fn bridge(paths: RuntimePaths, direct_tools: bool, mut config: Config) -> 
     // The broker receives the workspace explicitly, including on reconnect.
     // An idle stdio transport doesn't need to pin the workspace on disk.
     std::env::set_current_dir("/").context("failed to release the adapter working directory")?;
-    let adapter = Adapter {
+    let adapter = Arc::new(Adapter {
         paths,
         workspace,
         legacy_secrets,
         direct_tools,
         config,
         broker: Mutex::new(None),
-    };
+    });
     // Validate configuration before publishing the stdio MCP server, as before.
     adapter.connection().await?;
+    let follower = adapter.clone();
+    tokio::spawn(async move { follower.follow_broker().await });
     adapter
         .serve(rmcp::transport::stdio())
         .await
@@ -362,6 +370,33 @@ struct Adapter {
 }
 
 impl Adapter {
+    /// Rejoins a replacement broker without waiting for the next request.
+    /// Otherwise that broker would close the browser under this idle session
+    /// once its other adapters leave. Waits for a running broker instead of
+    /// starting one, but like any request it replaces an older version.
+    async fn follow_broker(&self) {
+        loop {
+            sleep(REJOIN_INTERVAL).await;
+            let lost = self
+                .broker
+                .lock()
+                .await
+                .as_ref()
+                // Empty after a failed reconnect.
+                .is_none_or(|client| client.is_transport_closed());
+            // A live broker publishes its socket and holds the lease; a killed
+            // one leaves only the socket.
+            if lost
+                && self.paths.socket.exists()
+                && matches!(lease_is_available(&self.paths.lock), Ok(false))
+                && let Err(error) = self.connection().await
+            {
+                warn!(%error, "could not rejoin the browser broker");
+                sleep(REJOIN_BACKOFF).await;
+            }
+        }
+    }
+
     async fn connection(&self) -> Result<Arc<BrokerClient>> {
         let mut current = self.broker.lock().await;
         if let Some(client) = current.as_ref() {
@@ -526,11 +561,12 @@ async fn connect_current_broker(
         );
     }
     let deadline = Instant::now() + BROKER_START_TIMEOUT;
+    let mut upgrade = false;
     loop {
         if Instant::now() >= deadline {
             bail!("managed browser broker did not become current within {BROKER_START_TIMEOUT:?}");
         }
-        let mut stream = connect_or_start(paths, config, deadline).await?;
+        let mut stream = connect_or_start(paths, config, deadline, upgrade).await?;
         let pid = peer_pid(&stream)?;
         match client_handshake(
             &mut stream,
@@ -544,6 +580,7 @@ async fn connect_current_broker(
             ConnectResponse::Accepted => return Ok(stream),
             ConnectResponse::ConfigMismatch => bail!(CONFIG_MISMATCH),
             ConnectResponse::Restarting => {
+                upgrade = true;
                 info!(adapter_version = %*PACKAGE_VERSION, "browser broker restarting for upgrade");
             }
             ConnectResponse::Legacy => {
@@ -556,6 +593,7 @@ async fn connect_current_broker(
                 };
                 match response {
                     ConnectResponse::Restarting => {
+                        upgrade = true;
                         info!(adapter_version = %*PACKAGE_VERSION, "browser broker restarting for upgrade");
                     }
                     ConnectResponse::Legacy => {
@@ -623,6 +661,7 @@ async fn connect_or_start(
     paths: &RuntimePaths,
     config: &Config,
     deadline: Instant,
+    upgrade: bool,
 ) -> Result<UnixStream> {
     let mut child: Option<tokio::process::Child> = None;
     loop {
@@ -638,7 +677,7 @@ async fn connect_or_start(
         }
         if lease_is_available(&paths.lock)? && child.is_none() {
             paths.prepare_parent()?;
-            child = Some(spawn_managed_broker(config)?);
+            child = Some(spawn_managed_broker(config, upgrade)?);
         }
         if let Some(contender) = child.as_mut()
             && let Some(status) = contender
@@ -736,7 +775,7 @@ fn signal_peer(peer: &BrokerPeer, signal: libc::c_int) -> Result<bool> {
     Ok(true)
 }
 
-fn spawn_managed_broker(config: &Config) -> Result<tokio::process::Child> {
+fn spawn_managed_broker(config: &Config, upgrade: bool) -> Result<tokio::process::Child> {
     let executable = std::env::current_exe().context("failed to locate the browser MCP binary")?;
     let encoded = serde_json::to_string(config).context("failed to encode broker configuration")?;
     let mut command = tokio::process::Command::new(executable);
@@ -747,6 +786,9 @@ fn spawn_managed_broker(config: &Config) -> Result<tokio::process::Child> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(false);
+    if upgrade {
+        command.arg("--upgrade");
+    }
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -775,16 +817,21 @@ async fn connect_or_absent(path: &Path) -> Result<Option<UnixStream>> {
     }
 }
 
-async fn run_managed_broker(config: Arc<Config>, paths: RuntimePaths) -> Result<()> {
+async fn run_managed_broker(config: Arc<Config>, paths: RuntimePaths, upgrade: bool) -> Result<()> {
     let Some(socket_lease) = try_exclusive_lease(&paths.lock)? else {
         // Concurrent adapters can race to start the broker. The winner owns the
         // lease; every adapter independently waits for its socket.
         return Ok(());
     };
-    run_broker(config, paths, socket_lease).await
+    run_broker(config, paths, socket_lease, upgrade).await
 }
 
-async fn run_broker(config: Arc<Config>, paths: RuntimePaths, _socket_lease: File) -> Result<()> {
+async fn run_broker(
+    config: Arc<Config>,
+    paths: RuntimePaths,
+    _socket_lease: File,
+    upgrade: bool,
+) -> Result<()> {
     let _profile_lease = profile_lease(&config.profile)?;
     super::logging::enable(&config.profile)?;
     let persistence = OwnershipPersistence::open(config.profile.join(STATE_FILE))?;
@@ -822,7 +869,13 @@ async fn run_broker(config: Arc<Config>, paths: RuntimePaths, _socket_lease: Fil
     });
     let mut connections = JoinSet::new();
     let (shutdown, _) = watch::channel(false);
-    let idle = sleep(BROKER_START_TIMEOUT);
+    let started = Instant::now();
+    let keep_until = if upgrade {
+        started + UPGRADE_GRACE
+    } else {
+        started
+    };
+    let idle = sleep_until(keep_until.max(started + BROKER_START_TIMEOUT));
     tokio::pin!(idle);
     let exit = loop {
         tokio::select! {
@@ -850,7 +903,7 @@ async fn run_broker(config: Arc<Config>, paths: RuntimePaths, _socket_lease: Fil
                     }
                 }
                 if connections.is_empty() {
-                    idle.as_mut().reset(Instant::now() + MANAGED_IDLE_GRACE);
+                    idle.as_mut().reset(keep_until.max(Instant::now() + MANAGED_IDLE_GRACE));
                 }
             }
             _ = &mut idle, if connections.is_empty() => break Ok(false),
@@ -1890,7 +1943,8 @@ async fn release_session(paths: &RuntimePaths, config: &Config, session_id: &str
         loop {
             let result = async {
                 let mut stream =
-                    connect_or_start(paths, config, Instant::now() + BROKER_START_TIMEOUT).await?;
+                    connect_or_start(paths, config, Instant::now() + BROKER_START_TIMEOUT, false)
+                        .await?;
                 validate_broker_peer(&stream)?;
                 write_handshake(
                     &mut stream,
