@@ -94,6 +94,16 @@ pub fn network_result(result: &mut CallToolResult) {
         })
     {
         super::privacy::network(data);
+        // Only the request open in DevTools is worth marking on every row.
+        for row in data
+            .get_mut("networkRequests")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            row.retain(|key, value| key != "selectedInDevToolsUI" || *value != false);
+        }
         result
             .content
             .retain(|block| !matches!(block, ContentBlock::Text(_)));
@@ -106,27 +116,55 @@ pub fn network_result(result: &mut CallToolResult) {
 /// Output schemas for the actions whose results scripts consume. Hosts that
 /// call tools from code hand these objects to the script instead of the text.
 pub fn output_schema(name: &str) -> Option<Value> {
-    let rows = |key: &str, item: Value| {
+    let list = |key: &str, row: Value, required: &[&str]| {
         json!({"type":"object","properties":{
-            key: {"type":"array","items":item},
-            "hasNextPage": {"type":"boolean"}
+            key: {"type":"array","items":{"type":"object","properties":row,"required":required}}
         },"required":[key]})
     };
-    Some(match name {
+    let paginated = |key: &str, row: Value, required: &[&str]| {
+        let mut schema = list(key, row, required);
+        schema["properties"]["hasNextPage"] = json!({"type":"boolean"});
+        schema["required"] = json!([key, "hasNextPage"]);
+        schema
+    };
+    let mut schema = match name {
         "evaluate_script" => json!({"type":"object","properties":{
             "value": {"description":"The function's JSON-serializable return value."}
         },"required":["value"]}),
-        "list_pages" => rows(
+        "list_pages" => list(
             "pages",
-            json!({"type":"object","properties":{
-            "page": {"type":"string"}, "url": {"type":"string"},
-            "title": {"type":"string"}, "selected": {"type":"boolean"}
-        },"required":["page","url","title","selected"]}),
+            json!({
+                "page": {"type":"string"}, "url": {"type":"string"},
+                "title": {"type":"string"}, "selected": {"type":"boolean"}
+            }),
+            &["page", "url", "title", "selected"],
         ),
-        "list_console_messages" => rows("messages", json!({"type":"object"})),
-        "list_network_requests" => rows("requests", json!({"type":"object"})),
+        // Issues carry `title` instead of `text`; `count` marks repeats.
+        "list_console_messages" => paginated(
+            "messages",
+            json!({
+                "id": {"type":"integer"}, "type": {"type":"string"}, "text": {"type":"string"},
+                "title": {"type":"string"}, "count": {"type":"integer"},
+                "argsCount": {"type":"integer"}, "stackTrace": {"type":"string"}
+            }),
+            &["id", "type"],
+        ),
+        "list_network_requests" => paginated(
+            "requests",
+            json!({
+                "requestId": {"type":"integer"}, "method": {"type":"string"}, "url": {"type":"string"},
+                "status": {"type":"string","description":"HTTP status code, failure text or \"pending\"."},
+                "selectedInDevToolsUI": {"type":"boolean"}
+            }),
+            &["requestId", "method", "url", "status"],
+        ),
         _ => return None,
-    })
+    };
+    schema["properties"]["notes"] = json!({
+        "type":"string",
+        "description":"Notices, such as an open dialog, a new page or a saved file."
+    });
+    Some(schema)
 }
 
 /// The value an `evaluate_script` call returned; upstream reports it only as a
@@ -141,6 +179,37 @@ pub fn evaluate_value(result: &CallToolResult) -> Option<Value> {
             let (value, _) = rest.split_once("\n```")?;
             serde_json::from_str(value).ok()
         })
+}
+
+/// What the text says beyond the typed data. Hosts that show only the typed
+/// copy would otherwise hide it.
+fn notes(name: &str, result: &CallToolResult) -> Option<String> {
+    let mut blocks = result.content.iter().filter_map(|block| block.as_text());
+    let upstream = blocks.next().map_or("", |block| block.text.as_str());
+    // Our own short notices come first; console errors can be long and get cut.
+    let mut notes: Vec<_> = blocks.map(|block| block.text.trim().to_owned()).collect();
+    if name == "evaluate_script" {
+        // The value is one line of JSON, or `undefined`.
+        let rest = upstream
+            .split_once("Script ran on page and returned:\n```json\n")
+            .and_then(|(before, rest)| Some((before, rest.split_once("\n```")?.1)));
+        match rest {
+            Some((before, after)) => notes.extend([before.trim(), after.trim()].map(str::to_owned)),
+            None => notes.push(upstream.trim().to_owned()),
+        }
+    } else if let Some(dialog) = result
+        .structured_content
+        .as_ref()
+        .and_then(|data| data.get("dialog"))
+    {
+        notes.push(format!(
+            "Open {} dialog: {}. Call handle_dialog before continuing.",
+            dialog["type"].as_str().unwrap_or("page"),
+            dialog["message"]
+        ));
+    }
+    notes.retain(|note| !note.is_empty());
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 /// Builds the typed result declared by `output_schema`, before the raw
@@ -160,7 +229,7 @@ fn typed(name: &str, result: &CallToolResult) -> Option<Value> {
             .cloned()
             .unwrap_or(json!([]))
     };
-    Some(match name {
+    let mut typed = match name {
         "evaluate_script" => {
             // undefined, functions and filePath output have no JSON block.
             json!({ "value": evaluate_value(result).unwrap_or(Value::Null) })
@@ -189,7 +258,11 @@ fn typed(name: &str, result: &CallToolResult) -> Option<Value> {
             json!({"requests": list("networkRequests"), "hasNextPage": has_next()})
         }
         _ => return None,
-    })
+    };
+    if let Some(notes) = notes(name, result) {
+        typed["notes"] = notes.into();
+    }
+    Some(typed)
 }
 
 fn redact(value: &mut Value) {
@@ -209,6 +282,22 @@ fn redact(value: &mut Value) {
 /// copy to the model instead of the text, so it must be no larger.
 const RESULT_LIMIT: usize = 32 * 1024;
 
+/// Long console errors must not turn a small, successful result into an error.
+const NOTES_LIMIT: usize = 4 * 1024;
+
+/// Cuts `text` to at most `limit` bytes and returns whether it was too long.
+fn truncate(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
+        return false;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    true
+}
+
 /// `typed_action` names the direct tool whose declared output schema the
 /// result must satisfy; compact dispatch passes `None` and returns text only.
 pub fn model_result(mut result: CallToolResult, typed_action: Option<&str>) -> CallToolResult {
@@ -218,6 +307,12 @@ pub fn model_result(mut result: CallToolResult, typed_action: Option<&str>) -> C
     result.structured_content = None;
     if let Some(value) = typed.as_mut() {
         redact(value);
+        // After redaction, so a cut cannot leave part of a secret behind.
+        if let Some(Value::String(notes)) = value.get_mut("notes")
+            && truncate(notes, NOTES_LIMIT)
+        {
+            notes.push_str("\n[Notes limited to 4 KiB.]");
+        }
         let serialized = serde_json::to_string(value).unwrap_or_default();
         // Strings are redacted above; a secret left in a number or object key
         // withholds the typed copy instead, leaving the redacted text.
@@ -241,14 +336,7 @@ pub fn model_result(mut result: CallToolResult, typed_action: Option<&str>) -> C
             if let std::borrow::Cow::Owned(redacted) = super::privacy::known(&text.text) {
                 text.text = redacted;
             }
-            if text.text.len() > remaining {
-                let mut end = remaining;
-                while !text.text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.text.truncate(end);
-                truncated = true;
-            }
+            truncated |= truncate(&mut text.text, remaining);
             remaining -= text.text.len();
         }
     }
@@ -319,6 +407,56 @@ mod tests {
         assert_eq!(
             model_result(console, Some("list_console_messages")).structured_content,
             Some(json!({"messages":[{"id":1,"text":"hi"}],"hasNextPage":true}))
+        );
+
+        let saved = CallToolResult::success(vec![
+            ContentBlock::text("Script ran on page. Output saved to out.json."),
+            ContentBlock::text("New owned page(s): p2."),
+        ]);
+        assert_eq!(
+            model_result(saved, Some("evaluate_script")).structured_content,
+            Some(json!({
+                "value":null,
+                "notes":"New owned page(s): p2.\nScript ran on page. Output saved to out.json."
+            }))
+        );
+        let undefined = CallToolResult::success(vec![ContentBlock::text(
+            "Script ran on page and returned:\n```json\nundefined\n```\n## Console errors during this call\nmsgid=1 [error] boom",
+        )]);
+        assert_eq!(
+            model_result(undefined, Some("evaluate_script")).structured_content,
+            Some(json!({
+                "value":null,
+                "notes":"## Console errors during this call\nmsgid=1 [error] boom"
+            }))
+        );
+        let noisy = CallToolResult::success(vec![ContentBlock::text(format!(
+            "Script ran on page and returned:\n```json\n1\n```\n{}",
+            "é".repeat(RESULT_LIMIT)
+        ))]);
+        let noisy = model_result(noisy, Some("evaluate_script"));
+        assert_ne!(noisy.is_error, Some(true));
+        let noisy = noisy.structured_content.unwrap();
+        assert_eq!(noisy["value"], 1);
+        assert!(noisy["notes"].as_str().unwrap().len() < NOTES_LIMIT + 100);
+        let mut blocked = CallToolResult::success(vec![ContentBlock::text("# Open dialog")]);
+        blocked.structured_content = Some(json!({
+            "networkRequests":[
+                {"requestId":1,"selectedInDevToolsUI":false},
+                {"requestId":2,"selectedInDevToolsUI":true}
+            ],
+            "dialog":{"type":"confirm","message":"Leave?"}
+        }));
+        network_result(&mut blocked);
+        let text = &blocked.content[0].as_text().unwrap().text;
+        assert_eq!(text.matches("selectedInDevToolsUI").count(), 1, "{text}");
+        assert_eq!(
+            model_result(blocked, Some("list_network_requests")).structured_content,
+            Some(json!({
+                "requests":[{"requestId":1},{"requestId":2,"selectedInDevToolsUI":true}],
+                "hasNextPage":false,
+                "notes":"Open confirm dialog: \"Leave?\". Call handle_dialog before continuing."
+            }))
         );
         for name in [
             "evaluate_script",

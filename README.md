@@ -164,9 +164,10 @@ raw snapshots.
 Direct tools declare output schemas for the results scripts use most:
 `evaluate_script` returns `{ value }`, `list_pages` returns `{ pages }`, and
 `list_console_messages` and `list_network_requests` return `{ messages }` or
-`{ requests }` with `hasNextPage`. Hosts that run tools from code pass these
-objects to the script; other actions return text. Typed results larger than
-32 KiB come back as an error that asks for less data.
+`{ requests }` with `hasNextPage`. An optional `notes` string carries notices
+such as an open dialog, a new page or a saved file. Hosts that run tools from
+code pass these objects to the script; other actions return text. Typed results
+larger than 32 KiB come back as an error that asks for less data.
 
 With Code Mode disabled, the server appears on the native tool list as two
 compact tools instead:

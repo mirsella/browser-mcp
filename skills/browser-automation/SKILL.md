@@ -26,7 +26,7 @@ Every result you return lands in context; snapshots and network lists are large.
 - When you call the tools from code, filter results there and return a summary.
   `evaluate_script` gives `{value}`, `list_pages` gives `{pages}`, and the
   console and network lists give `{messages}` / `{requests}` plus
-  `hasNextPage`; other tools return text.
+  `hasNextPage`. Check `notes` when present. Other tools return text.
 - Scope snapshots with `find` (text search), `within` (a UID), `interactive`,
   `diff`, or `maxLines` (default 300). Don't take a full snapshot again just to
   find one element.
