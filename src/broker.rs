@@ -1211,6 +1211,14 @@ fn route_request(
     Ok((client.owner_id(id)?, request))
 }
 
+// TODO: make one tool per action the default and remove help/dispatch once both
+// of these hold:
+// - Codex reliably finds deferred MCP tools. Check that these are fixed in the
+//   Codex release in use (both were open on 2026-12-31):
+//   https://github.com/openai/codex/issues/32101 (Code Mode omits tool_search)
+//   https://github.com/openai/codex/issues/56973 (full tool names find nothing)
+// - Direct tools no longer cost more in Claude Code. Rerun the comparison in
+//   docs/evals/2026-12-31-tool-modes.md.
 pub(super) fn compact_tools() -> Vec<Tool> {
     let dispatch_schema = json!({
         "type": "object",
