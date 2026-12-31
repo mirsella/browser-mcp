@@ -202,9 +202,13 @@ fn notes(name: &str, result: &CallToolResult) -> Option<String> {
         .as_ref()
         .and_then(|data| data.get("dialog"))
     {
+        let kind = dialog["type"].as_str().unwrap_or("page");
+        let default = match dialog.get("defaultValue") {
+            Some(value) if kind == "prompt" => format!(" (default value: {value})"),
+            _ => String::new(),
+        };
         notes.push(format!(
-            "Open {} dialog: {}. Call handle_dialog before continuing.",
-            dialog["type"].as_str().unwrap_or("page"),
+            "Open {kind} dialog: {}{default}. Call handle_dialog before continuing.",
             dialog["message"]
         ));
     }
@@ -445,7 +449,7 @@ mod tests {
                 {"requestId":1,"selectedInDevToolsUI":false},
                 {"requestId":2,"selectedInDevToolsUI":true}
             ],
-            "dialog":{"type":"confirm","message":"Leave?"}
+            "dialog":{"type":"confirm","message":"Leave?","defaultValue":""}
         }));
         network_result(&mut blocked);
         let text = &blocked.content[0].as_text().unwrap().text;
@@ -457,6 +461,14 @@ mod tests {
                 "hasNextPage":false,
                 "notes":"Open confirm dialog: \"Leave?\". Call handle_dialog before continuing."
             }))
+        );
+        let mut prompt = CallToolResult::success(vec![ContentBlock::text("# Open dialog")]);
+        prompt.structured_content = Some(json!({
+            "dialog":{"type":"prompt","message":"Name?","defaultValue":"Bob"}
+        }));
+        assert_eq!(
+            notes("list_pages", &prompt).unwrap(),
+            "Open prompt dialog: \"Name?\" (default value: \"Bob\"). Call handle_dialog before continuing."
         );
         for name in [
             "evaluate_script",

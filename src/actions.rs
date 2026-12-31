@@ -292,7 +292,10 @@ fn concise(tool: &mut Tool, props: &mut Map<String, Value>) -> Result<()> {
         ),
         "handle_dialog" => (
             "Accept or dismiss an open alert, confirm or prompt dialog.",
-            &[("promptText", "Text to enter into a prompt dialog.")],
+            &[(
+                "promptText",
+                "Text to enter into a prompt dialog. Accepting without it submits an empty answer, not the dialog's default.",
+            )],
         ),
         "take_snapshot" => (
             "Text snapshot of the page's accessibility tree with a uid for each element, for click, fill and similar actions. \
